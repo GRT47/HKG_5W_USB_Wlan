@@ -6,6 +6,7 @@ captures/
 usb_root/
 pkg_stage/
 package_usbwifi_hotspot/src/
+package_usbwifi_hotspot/bins/
 dump_kernel_usbwifi/NEMESIS.data
 dump_kernel_usbwifi/NEMESIS.sh
 .gradle/

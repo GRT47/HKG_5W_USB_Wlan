@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# USB Wireless LAN Card Hotspot (AP) & Client (STA) Daemon for HKG Gen5W (v2.0.11)
+# USB Wireless LAN Card Hotspot (AP) & Client (STA) Daemon for HKG Gen5W (v2.0.12)
 export PATH=/data/nemesis/bin:/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin
 export LD_LIBRARY_PATH=/vendor/lib:/system/lib
 export ANDROID_ROOT=/system
@@ -35,7 +35,32 @@ if [ -d /data/misc/wifi ]; then
     done
 fi
 
-# Single-instance guard (pure mksh: checks both daemon.pid and all /proc/[0-9]*/fd/1)
+# Atomic singleton lock + /proc guard (prevents duplicate concurrent daemon launches)
+if mkdir "$TMP_DIR/daemon.lockdir" 2>/dev/null; then
+    echo "$$" > "$TMP_DIR/daemon.lockdir/pid" 2>/dev/null
+else
+    _ld_pid=""
+    [ -f "$TMP_DIR/daemon.lockdir/pid" ] && read -r _ld_pid < "$TMP_DIR/daemon.lockdir/pid" 2>/dev/null
+    [ -z "$_ld_pid" ] && [ -f "$TMP_DIR/daemon.pid" ] && read -r _ld_pid < "$TMP_DIR/daemon.pid" 2>/dev/null
+    if [ "$_ld_pid" = "$$" ]; then
+        echo "$$" > "$TMP_DIR/daemon.lockdir/pid" 2>/dev/null
+    elif [ -n "$_ld_pid" ] && [ -d "/proc/$_ld_pid" ] && kill -0 "$_ld_pid" 2>/dev/null; then
+        exit 0
+    else
+        sleep 1
+        _ld_pid=""
+        [ -f "$TMP_DIR/daemon.lockdir/pid" ] && read -r _ld_pid < "$TMP_DIR/daemon.lockdir/pid" 2>/dev/null
+        if [ -n "$_ld_pid" ] && [ -d "/proc/$_ld_pid" ] && kill -0 "$_ld_pid" 2>/dev/null; then
+            exit 0
+        fi
+        rm -rf "$TMP_DIR/daemon.lockdir" 2>/dev/null
+        if mkdir "$TMP_DIR/daemon.lockdir" 2>/dev/null; then
+            echo "$$" > "$TMP_DIR/daemon.lockdir/pid" 2>/dev/null
+        else
+            exit 0
+        fi
+    fi
+fi
 if [ -f "$TMP_DIR/daemon.pid" ]; then
     read -r _old_dpid < "$TMP_DIR/daemon.pid" 2>/dev/null
     if [ -n "$_old_dpid" ] && [ "$_old_dpid" != "$$" ] && [ -d "/proc/$_old_dpid" ] && kill -0 "$_old_dpid" 2>/dev/null; then
@@ -62,7 +87,7 @@ done
 exec >>"$TMP_DIR/daemon_stdout.log" 2>&1
 echo "$$" > "$TMP_DIR/daemon.pid" 2>/dev/null
 # Clear any stale one-shot trigger files left over across reboots
-rm -f "$TMP_DIR/force_restart" "$TMP_DIR/ota_reload_daemon" "$TMP_DIR/trigger_scan" "$TMP_DIR/disconnect_sta" "$TMP_DIR/sta_paused" "$TMP_DIR/trigger_modeswitch" "$TMP_DIR/modeswitch_done" "$TMP_DIR/wpa_ctrl_req" "$TMP_DIR/wpa_ctrl_done" 2>/dev/null
+rm -f "$TMP_DIR/force_restart" "$TMP_DIR/ota_reload_daemon" "$TMP_DIR/trigger_scan" "$TMP_DIR/disconnect_sta" "$TMP_DIR/sta_paused" "$TMP_DIR/trigger_modeswitch" "$TMP_DIR/modeswitch_done" "$TMP_DIR/wpa_ctrl_req" "$TMP_DIR/wpa_ctrl_done" "$TMP_DIR/daemon_error.txt" 2>/dev/null
 
 # Stock Android 4.4.2 mksh has no 'printf' builtin/binary; use 'print -r' on mksh.
 raw_print() {
@@ -380,6 +405,7 @@ kick_wpa_scan() {
 
 # Keep the wpa_supplicant logcat streamer alive (restart if it died or PID reused)
 ensure_wpa_log_streamer() {
+    [ -x /system/bin/wpa_supplicant ] || return 0
     local _lp="" _lfd=""
     read -r _lp < "$TMP_DIR/wpa_logcat.pid" 2>/dev/null
     if [ -n "$_lp" ] && [ -d "/proc/$_lp" ]; then
@@ -564,6 +590,10 @@ on_stop() {
     log_info "Stopping USB Wi-Fi service"
     stop_ap_daemons
     stop_sta_daemons
+    if [ -f "$TMP_DIR/daemon.lockdir/pid" ]; then
+        read -r _lp < "$TMP_DIR/daemon.lockdir/pid" 2>/dev/null
+        [ "$_lp" = "$$" ] && rm -rf "$TMP_DIR/daemon.lockdir" 2>/dev/null
+    fi
     rm -f "$TMP_DIR/daemon.pid" 2>/dev/null
     exit 0
 }
@@ -661,7 +691,7 @@ trigger_usb_modeswitch() {
                         (
                             echo 0 > "$_d/authorized" 2>/dev/null
                             sleep 1
-                            echo 1 > "$_d/authorized" 2>/dev/null
+                            [ -w "$_d/authorized" ] && echo 1 > "$_d/authorized" 2>/dev/null
                         ) &
                         _mw=$!
                         for _bw in 1 2 3; do
@@ -735,6 +765,7 @@ STA_DISCONN_TICKS=0
 STA_POLL_TICK=0
 STA_HAS_NETWORKS=0
 STA_ACTIVE_NET=""
+MISSING_BIN_BACKOFF=0
 
 load_single_ko() {
     local _mbase="$1" _plat _target_ko _all_args
@@ -833,19 +864,64 @@ ensure_driver_loaded() {
     return 1
 }
 
-ensure_hostapd_usb_binary() {
-    if [ ! -x "$TMP_DIR/hostapd_usb" ]; then
-        CLASSPATH="$APP_DIR/bin/usbwifistatus.jar" /system/bin/app_process /system/bin com.hkg.usbwifi.UsbWifiStatusMain patch-hostapd /system/bin/hostapd "$TMP_DIR/hostapd_usb" >/dev/null 2>&1
-        if [ ! -f "$TMP_DIR/hostapd_usb" ]; then
-            cp /system/bin/hostapd "$TMP_DIR/hostapd_usb" 2>/dev/null
+resolve_wpa_bin() {
+    if [ -x /system/bin/wpa_supplicant ]; then
+        echo "/system/bin/wpa_supplicant"
+        return 0
+    fi
+    if [ -f "$APP_DIR/bin/wpa_supplicant" ]; then
+        [ -x "$APP_DIR/bin/wpa_supplicant" ] || chmod 755 "$APP_DIR/bin/wpa_supplicant" 2>/dev/null
+        if [ -x "$APP_DIR/bin/wpa_supplicant" ]; then
+            echo "$APP_DIR/bin/wpa_supplicant"
+            return 0
         fi
-        chmod 755 "$TMP_DIR/hostapd_usb" 2>/dev/null
+    fi
+    return 1
+}
+
+ensure_hostapd_usb_binary() {
+    if [ -x /system/bin/hostapd ]; then
+        if [ ! -x "$TMP_DIR/hostapd_usb" ]; then
+            CLASSPATH="$APP_DIR/bin/usbwifistatus.jar" /system/bin/app_process /system/bin com.hkg.usbwifi.UsbWifiStatusMain patch-hostapd /system/bin/hostapd "$TMP_DIR/hostapd_usb" >/dev/null 2>&1
+            if [ ! -f "$TMP_DIR/hostapd_usb" ]; then
+                cp /system/bin/hostapd "$TMP_DIR/hostapd_usb" 2>/dev/null
+            fi
+            chmod 755 "$TMP_DIR/hostapd_usb" 2>/dev/null
+        fi
+    elif [ -f "$APP_DIR/bin/hostapd" ]; then
+        [ -x "$APP_DIR/bin/hostapd" ] || chmod 755 "$APP_DIR/bin/hostapd" 2>/dev/null
     fi
 }
 
+resolve_hostapd_bin() {
+    ensure_hostapd_usb_binary >/dev/null 2>&1
+    if [ -x /system/bin/hostapd ] && [ -x "$TMP_DIR/hostapd_usb" ]; then
+        echo "$TMP_DIR/hostapd_usb"
+        return 0
+    fi
+    if [ -f "$APP_DIR/bin/hostapd" ]; then
+        [ -x "$APP_DIR/bin/hostapd" ] || chmod 755 "$APP_DIR/bin/hostapd" 2>/dev/null
+        if [ -x "$APP_DIR/bin/hostapd" ]; then
+            echo "$APP_DIR/bin/hostapd"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 start_hotspot_on_iface() {
-    local _iface="$1" _hpid
+    local _iface="$1" _hpid _hap_bin
     load_config
+    _hap_bin="$(resolve_hostapd_bin)"
+    if [ -z "$_hap_bin" ]; then
+        if [ "$MISSING_BIN_BACKOFF" = "0" ]; then
+            log_info "ERROR: hostapd not found (/system/bin/hostapd and bundled fallback missing)"
+        fi
+        echo "missing_hostapd" > "$TMP_DIR/daemon_error.txt" 2>/dev/null
+        MISSING_BIN_BACKOFF=6
+        save_active_snapshot
+        return 1
+    fi
     local _ip="$AP_IP"
     local _dstart="$DHCP_START"
     local _dend="$DHCP_END"
@@ -920,17 +996,26 @@ EOF
     touch "$TMP_DIR/hostapd.log" 2>/dev/null
     chmod 666 "$TMP_DIR/hostapd.log" 2>/dev/null
 
-    "$TMP_DIR/hostapd_usb" -e "$WIFI_WORK_DIR/entropy.bin" "$WIFI_WORK_DIR/hostapd.conf" >> "$TMP_DIR/hostapd.log" 2>&1 &
+    "$_hap_bin" -e "$WIFI_WORK_DIR/entropy.bin" "$WIFI_WORK_DIR/hostapd.conf" >> "$TMP_DIR/hostapd.log" 2>&1 &
     _hpid=$!
     echo "$_hpid" > "$TMP_DIR/hostapd.pid"
     sleep 2
     if [ ! -d "/proc/$_hpid" ]; then
         log_info "WARN: hostapd exited immediately -> retrying with hostapd.conf 0644"
         chmod 644 "$WIFI_WORK_DIR/hostapd.conf" 2>/dev/null
-        "$TMP_DIR/hostapd_usb" -e "$WIFI_WORK_DIR/entropy.bin" "$WIFI_WORK_DIR/hostapd.conf" >> "$TMP_DIR/hostapd.log" 2>&1 &
-        echo $! > "$TMP_DIR/hostapd.pid"
+        "$_hap_bin" -e "$WIFI_WORK_DIR/entropy.bin" "$WIFI_WORK_DIR/hostapd.conf" >> "$TMP_DIR/hostapd.log" 2>&1 &
+        _hpid=$!
+        echo "$_hpid" > "$TMP_DIR/hostapd.pid"
         sleep 2
     fi
+    if [ ! -d "/proc/$_hpid" ]; then
+        log_info "ERROR: hostapd failed to stay running (bin=$_hap_bin)"
+        echo "hostapd_start_failed" > "$TMP_DIR/daemon_error.txt" 2>/dev/null
+        save_active_snapshot
+        return 1
+    fi
+    rm -f "$TMP_DIR/daemon_error.txt" 2>/dev/null
+    MISSING_BIN_BACKOFF=0
 
     # Re-ensure IP address in case hostapd reset interface state on startup
     if ! ip -4 addr show dev "$_iface" 2>/dev/null | grep -q "$_ip/"; then
@@ -1079,13 +1164,13 @@ EOF
     fi
     sleep 1
 
-    log_info "SoftAP active on $_iface ($_ip/$AP_PREFIX, SSID=$AP_SSID, DNS=$_dns_list)"
+    log_info "SoftAP active on $_iface ($_ip/$AP_PREFIX, SSID=$AP_SSID, DNS=$_dns_list, bin=$_hap_bin)"
     save_active_snapshot
     sync_logs_to_usb
 }
 
 start_sta_on_iface() {
-    local _iface="$1" _prio=100 _s_line _s_ssid _s_pass _wpid _has_net=0 _tab _cr
+    local _iface="$1" _prio=100 _s_line _s_ssid _s_pass _wpid _has_net=0 _tab _cr _wpa_bin
     _tab="	"
     if [ -n "${KSH_VERSION:-}" ]; then
         _cr="$(print -n '\r')"
@@ -1093,6 +1178,16 @@ start_sta_on_iface() {
         _cr="$(printf '\r')"
     fi
     load_config
+    _wpa_bin="$(resolve_wpa_bin)"
+    if [ -z "$_wpa_bin" ]; then
+        if [ "$MISSING_BIN_BACKOFF" = "0" ]; then
+            log_info "ERROR: wpa_supplicant not found (/system/bin/wpa_supplicant and bundled fallback missing)"
+        fi
+        echo "missing_wpa_supplicant" > "$TMP_DIR/daemon_error.txt" 2>/dev/null
+        MISSING_BIN_BACKOFF=6
+        save_active_snapshot
+        return 1
+    fi
     stop_ap_daemons
     stop_sta_daemons
 
@@ -1168,20 +1263,31 @@ EOF
     # Stream wpa_supplicant's logcat output continuously: the head unit's logcat ring buffer is tiny,
     # so periodic "logcat -d" dumps lose association / 4-way handshake / disconnect reasons.
     : > "$TMP_DIR/wpa_supplicant.log" 2>/dev/null
-    logcat -v time -s wpa_supplicant:V >> "$TMP_DIR/wpa_supplicant.log" 2>/dev/null &
-    echo $! > "$TMP_DIR/wpa_logcat.pid"
+    if [ "$_wpa_bin" = "/system/bin/wpa_supplicant" ]; then
+        logcat -v time -s wpa_supplicant:V >> "$TMP_DIR/wpa_supplicant.log" 2>/dev/null &
+        echo $! > "$TMP_DIR/wpa_logcat.pid"
+    fi
     # -d (diagnostic): logs scan results and why each BSS is skipped ("skip - ...") / auth failures
-    /system/bin/wpa_supplicant -d -Dnl80211 -i"$_iface" -c"$WIFI_WORK_DIR/wpa_supplicant.conf" >>"$TMP_DIR/wpa_supplicant.log" 2>&1 &
+    "$_wpa_bin" -d -Dnl80211 -i"$_iface" -c"$WIFI_WORK_DIR/wpa_supplicant.conf" >>"$TMP_DIR/wpa_supplicant.log" 2>&1 &
     _wpid=$!
     echo "$_wpid" > "$TMP_DIR/wpa_supplicant.pid"
     sleep 2
     if [ ! -d "/proc/$_wpid" ]; then
         log_info "WARN: wpa_supplicant exited immediately -> retrying with wpa_supplicant.conf 0644"
         chmod 644 "$WIFI_WORK_DIR/wpa_supplicant.conf" 2>/dev/null
-        /system/bin/wpa_supplicant -d -Dnl80211 -i"$_iface" -c"$WIFI_WORK_DIR/wpa_supplicant.conf" >>"$TMP_DIR/wpa_supplicant.log" 2>&1 &
-        echo $! > "$TMP_DIR/wpa_supplicant.pid"
+        "$_wpa_bin" -d -Dnl80211 -i"$_iface" -c"$WIFI_WORK_DIR/wpa_supplicant.conf" >>"$TMP_DIR/wpa_supplicant.log" 2>&1 &
+        _wpid=$!
+        echo "$_wpid" > "$TMP_DIR/wpa_supplicant.pid"
         sleep 2
     fi
+    if [ ! -d "/proc/$_wpid" ]; then
+        log_info "ERROR: wpa_supplicant failed to stay running (bin=$_wpa_bin)"
+        echo "wpa_start_failed" > "$TMP_DIR/daemon_error.txt" 2>/dev/null
+        save_active_snapshot
+        return 1
+    fi
+    rm -f "$TMP_DIR/daemon_error.txt" 2>/dev/null
+    MISSING_BIN_BACKOFF=0
     STA_KICK_TICK=0
     STA_DISCONN_TICKS=0
     STA_POLL_TICK=0
@@ -1203,7 +1309,7 @@ EOF
         [ -f "$_rproc/ap_info" ] && cat "$_rproc/ap_info" > "$TMP_DIR/sta_ap_info.txt" 2>/dev/null
         [ -f "$_rproc/rx_signal" ] && cat "$_rproc/rx_signal" > "$TMP_DIR/sta_rx_signal.txt" 2>/dev/null
     done
-    log_info "Client (STA) wpa_supplicant started on $_iface"
+    log_info "Client (STA) wpa_supplicant started on $_iface (bin=$_wpa_bin)"
     save_active_snapshot
 }
 
@@ -1431,7 +1537,7 @@ SNAP_TICK=0
 while true; do
     ensure_ui_daemon_running
     if [ -f "$TMP_DIR/ota_reload_daemon" ]; then
-        rm -f "$TMP_DIR/ota_reload_daemon" "$TMP_DIR/daemon.pid" 2>/dev/null
+        rm -rf "$TMP_DIR/ota_reload_daemon" "$TMP_DIR/daemon.pid" "$TMP_DIR/daemon.lockdir" 2>/dev/null
         log_info "OTA update applied -> re-executing usbwifi-hotspot-daemon.sh"
         exec /system/bin/sh "$APP_DIR/svc/usbwifi-hotspot-daemon.sh"
     fi
@@ -1440,6 +1546,7 @@ while true; do
         log_info "Mode switch / restart requested via UI dashboard"
         load_config
         INSMOD_FAILED=0
+        MISSING_BIN_BACKOFF=0
         stop_ap_daemons
         stop_sta_daemons
         ACTIVE_IFACE=""
@@ -1476,8 +1583,12 @@ while true; do
             if [ -n "$_iface" ]; then
                 if [ "$WIFI_MODE" = "sta" ]; then
                     if ! is_sta_healthy "$_iface"; then
-                        ACTIVE_IFACE="$_iface"
-                        start_sta_on_iface "$_iface"
+                        if [ "$MISSING_BIN_BACKOFF" -gt 0 ] && ! resolve_wpa_bin >/dev/null 2>&1; then
+                            MISSING_BIN_BACKOFF=$((MISSING_BIN_BACKOFF - 1))
+                        else
+                            ACTIVE_IFACE="$_iface"
+                            start_sta_on_iface "$_iface"
+                        fi
                     else
                         SNAP_TICK=$((SNAP_TICK + 1))
                         if [ "$SNAP_TICK" -ge 12 ]; then
@@ -1487,8 +1598,12 @@ while true; do
                     fi
                 else
                     if ! is_ap_healthy "$_iface"; then
-                        ACTIVE_IFACE="$_iface"
-                        start_hotspot_on_iface "$_iface"
+                        if [ "$MISSING_BIN_BACKOFF" -gt 0 ] && ! resolve_hostapd_bin >/dev/null 2>&1; then
+                            MISSING_BIN_BACKOFF=$((MISSING_BIN_BACKOFF - 1))
+                        else
+                            ACTIVE_IFACE="$_iface"
+                            start_hotspot_on_iface "$_iface"
+                        fi
                     else
                         SNAP_TICK=$((SNAP_TICK + 1))
                         if [ "$SNAP_TICK" -ge 12 ]; then

@@ -1,6 +1,7 @@
 package com.hkg.usbwifi;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileDescriptor;
@@ -37,6 +38,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
@@ -59,14 +62,14 @@ import javax.net.ssl.X509TrustManager;
  */
 public class UsbWifiStatusMain {
 
-    public static final String UI_VERSION = "2.0.11";
+    public static final String UI_VERSION = "2.0.12";
     public static final String GITHUB_RAW_HOST = "raw.githubusercontent.com";
     public static final String GITHUB_OTA_BASE_PATH = "/GRT47/HKG_5W_USB_Wlan/main/ota";
     public static final String DEFAULT_RELEASE_NOTES = ""
-            + "• Wi-Fi 클라이언트 모드 연결 시 '연결 중'에서 멈추던 현상 해결 (Android 4.4 mksh 쉘 호환 수정)\n"
-            + "• 순정 쉘에 printf/usleep/head 명령이 없어 wpa_supplicant.conf 설정이 비어있던 문제 수정\n"
-            + "• wpa_ctrl 소켓 REASSOCIATE 우선 시도 및 10초 지연 제거로 연결 속도 개선\n"
-            + "• Wi-Fi 검색·신호 폴링 최적화 및 패키지 빌드 쉘 호환성 자동 검증 추가";
+            + "• 순정 Wi-Fi 미탑재 헤드유닛(일본 등)용 정적 wpa_supplicant/hostapd 자동 폴백 및 OTA 자동 설치\n"
+            + "• 시스템 바이너리 부재 시 '연결 중' 무한 대기 대신 모듈 미설치 안내 및 백오프 적용\n"
+            + "• 데몬 중복 실행 레이스 방지(원자적 락) 및 sysfs authorized 경고 억제\n"
+            + "• 순정 Wi-Fi 탑재 차량은 기존과 동일하게 /system/bin 순정 바이너리 우선 사용";
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
     private static final String TMP_DIR_PATH = "/data/local/tmp/usbwifi_hotspot";
@@ -186,6 +189,7 @@ public class UsbWifiStatusMain {
 
         public int cpuLoadPct = 0;
         public String ramSummary = "💾 RAM: --";
+        public String daemonError = "";
 
         public List<String> connectedClients = new ArrayList<String>();
         public List<String> recentLogs = new ArrayList<String>();
@@ -683,9 +687,10 @@ public class UsbWifiStatusMain {
             snap.savedStaList.add(0, snap.staSsid);
         }
 
-        // 7. CPU & RAM usage
+        // 7. CPU & RAM usage & daemon error flag
         snap.cpuLoadPct = StatusDashboardOverlay.sampleCpuUsagePercent();
         snap.ramSummary = StatusDashboardOverlay.readRamUsageSummary();
+        snap.daemonError = readFirstLineQuick(new File(tmpDir, "daemon_error.txt")).trim();
 
         // 8. Recent logs from daemon.log & hostapd.log / wpa_supplicant.log
         List<String> dLogs = readTailLines(new File(tmpDir, "daemon.log"), 4);
@@ -1089,10 +1094,29 @@ public class UsbWifiStatusMain {
             Thread otaWorker = new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    try {
-                        // Wait 45s after boot/daemon start so LTE (rmnet1) or STA Wi-Fi (rtwlan0) is ready
-                        Thread.sleep(45000L);
-                    } catch (Throwable ignored) {
+                    if (needsFallbackWpaSupplicant(installDir) || needsFallbackHostapd(installDir)) {
+                        long[] healDelays = new long[]{5000L, 15000L, 30000L};
+                        for (int hi = 0; hi < healDelays.length; hi++) {
+                            if (!needsFallbackWpaSupplicant(installDir) && !needsFallbackHostapd(installDir)) {
+                                break;
+                            }
+                            try {
+                                Thread.sleep(healDelays[hi]);
+                            } catch (Throwable ignored) {
+                            }
+                            try {
+                                if (!isEditModalOpen && !otaCheckingOrUpdating) {
+                                    checkAndApplyGitHubOta(installDir, true, false, true);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    } else {
+                        try {
+                            // Wait 45s after boot/daemon start so LTE (rmnet1) or STA Wi-Fi (rtwlan0) is ready
+                            Thread.sleep(45000L);
+                        } catch (Throwable ignored) {
+                        }
                     }
                     while (true) {
                         try {
@@ -2704,6 +2728,12 @@ public class UsbWifiStatusMain {
                         setText.invoke(statusPillTv, "● " + tgt);
                         setColor.invoke(statusPillTv, 0xFFFCD34D);
                         setRoundedBg(statusPillTv, 0x33F59E0B, 0x66FBBF24, 1, 20f);
+                    } else if ("missing_wpa_supplicant".equals(snap.daemonError) || needsFallbackWpaSupplicant(installDir)) {
+                        setText.invoke(statusPillTv, otaCheckingOrUpdating
+                                ? "● Wi-Fi 수신 모듈 설치 필요 (OTA 자동 설치 중...)"
+                                : "● Wi-Fi 수신 모듈 미설치 (OTA 업데이트 필요)");
+                        setColor.invoke(statusPillTv, 0xFFFDA4AF);
+                        setRoundedBg(statusPillTv, 0x33E11D48, 0x66F43F5E, 1, 20f);
                     } else {
                         setText.invoke(statusPillTv, "● 수신 모드 준비 중...");
                         setColor.invoke(statusPillTv, 0xFFFCD34D);
@@ -2714,6 +2744,12 @@ public class UsbWifiStatusMain {
                         setText.invoke(statusPillTv, "● 핫스팟 신호 송출 중");
                         setColor.invoke(statusPillTv, 0xFF6EE7B7);
                         setRoundedBg(statusPillTv, 0x3310B981, 0x6634D399, 1, 20f);
+                    } else if ("missing_hostapd".equals(snap.daemonError) || needsFallbackHostapd(installDir)) {
+                        setText.invoke(statusPillTv, otaCheckingOrUpdating
+                                ? "● 핫스팟 모듈 설치 필요 (OTA 자동 설치 중...)"
+                                : "● 핫스팟 모듈 미설치 (OTA 업데이트 필요)");
+                        setColor.invoke(statusPillTv, 0xFFFDA4AF);
+                        setRoundedBg(statusPillTv, 0x33E11D48, 0x66F43F5E, 1, 20f);
                     } else {
                         setText.invoke(statusPillTv, "● 핫스팟 신호 준비 중...");
                         setColor.invoke(statusPillTv, 0xFFFCD34D);
@@ -2746,6 +2782,9 @@ public class UsbWifiStatusMain {
                 } else if (snap.hostapdAlive) {
                     setText.invoke(apSsidHintTv, "✔ 휴대폰 Wi-Fi 목록에서 이 이름을 선택하세요");
                     setColor.invoke(apSsidHintTv, 0xFF34D399);
+                } else if ("missing_hostapd".equals(snap.daemonError) || needsFallbackHostapd(installDir)) {
+                    setText.invoke(apSsidHintTv, "⚠ 순정 hostapd 없음 — 상단 [업데이트]로 모듈 설치 필요");
+                    setColor.invoke(apSsidHintTv, 0xFFFDA4AF);
                 } else {
                     setText.invoke(apSsidHintTv, "⏳ 무선 신호를 준비하고 있습니다...");
                     setColor.invoke(apSsidHintTv, 0xFFFCD34D);
@@ -2795,6 +2834,14 @@ public class UsbWifiStatusMain {
                             "• 신호 세기 : " + snap.staRssi + "\n"
                                     + "• 할당 IP : " + ipDisp + "\n"
                                     + "• 상태 : ✔ 외부 와이파이 수신 연결됨");
+                } else if ("missing_wpa_supplicant".equals(snap.daemonError) || needsFallbackWpaSupplicant(installDir)) {
+                    setText.invoke(staConnBadgeTv, "⚠ 모듈 미설치");
+                    setColor.invoke(staConnBadgeTv, 0xFFFDA4AF);
+                    setRoundedBg(staConnBadgeTv, 0x33E11D48, 0x66F43F5E, 1, 12f);
+                    setText.invoke(staConnectedSsidTv, snap.staSsid.isEmpty() ? "Wi-Fi 수신 모듈 필요" : snap.staSsid);
+                    setText.invoke(staConnectedDetailTv,
+                            "• 원인 : 순정 Wi-Fi 미탑재 차량 (/system/bin/wpa_supplicant 없음)\n"
+                                    + "• 해결 : 상단 [☁️ 업데이트] 실행 시 폴백 모듈 자동 설치");
                 } else {
                     setText.invoke(staConnBadgeTv, snap.staSsid.isEmpty() ? "⚪ 미연결" : "⏳ 연결 시도 중");
                     setColor.invoke(staConnBadgeTv, 0xFFFCD34D);
@@ -3408,6 +3455,8 @@ public class UsbWifiStatusMain {
                 String expJarSha = getOrDefault(vmap, "sha256_jar", "").toLowerCase(Locale.US);
                 String expDaemonSha = getOrDefault(vmap, "sha256_daemon", "").toLowerCase(Locale.US);
                 String expLaunchSha = getOrDefault(vmap, "sha256_launch", "").toLowerCase(Locale.US);
+                String expWpaSha = getOrDefault(vmap, "sha256_wpa_supplicant", "").toLowerCase(Locale.US);
+                String expHostapdSha = getOrDefault(vmap, "sha256_hostapd", "").toLowerCase(Locale.US);
                 if (remoteVer.isEmpty() || expJarSha.length() != 64 || expDaemonSha.length() != 64) {
                     throw new IOException("version.json 매니페스트 형식 오류");
                 }
@@ -3416,6 +3465,11 @@ public class UsbWifiStatusMain {
                 File localJar = new File(dir, "bin/usbwifistatus.jar");
                 File localDaemon = new File(dir, "svc/usbwifi-hotspot-daemon.sh");
                 File localLaunch = new File(dir, "bin/launch.sh");
+                File localWpa = new File(dir, "bin/wpa_supplicant");
+                File localHostapd = new File(dir, "bin/hostapd");
+
+                boolean needSysWpa = !new File("/system/bin/wpa_supplicant").canExecute();
+                boolean needSysHostapd = !new File("/system/bin/hostapd").canExecute();
 
                 String curJarSha = sha256File(localJar);
                 String curDaemonSha = sha256File(localDaemon);
@@ -3424,7 +3478,9 @@ public class UsbWifiStatusMain {
                 boolean jarChanged = !expJarSha.equalsIgnoreCase(curJarSha);
                 boolean daemonChanged = !expDaemonSha.equalsIgnoreCase(curDaemonSha);
                 boolean launchChanged = !expLaunchSha.isEmpty() && !expLaunchSha.equalsIgnoreCase(curLaunchSha);
-                boolean hasUpdate = jarChanged || daemonChanged || launchChanged;
+                boolean wpaChanged = needSysWpa && expWpaSha.length() == 64 && !expWpaSha.equalsIgnoreCase(sha256File(localWpa));
+                boolean hostapdChanged = needSysHostapd && expHostapdSha.length() == 64 && !expHostapdSha.equalsIgnoreCase(sha256File(localHostapd));
+                boolean hasUpdate = jarChanged || daemonChanged || launchChanged || wpaChanged || hostapdChanged;
 
                 String nowStr = new SimpleDateFormat("HH:mm", Locale.US).format(new Date());
                 if (!hasUpdate && !forceApply) {
@@ -3475,7 +3531,29 @@ public class UsbWifiStatusMain {
                     }
                 }
 
-                // 4. Backup & Atomic Replace (User config/hotspot.conf & saved_sta.conf are 100% untouched!)
+                // 4. Optional fallback static native daemons (only when /system/bin lacks them)
+                byte[] newWpaBytes = null;
+                boolean needDownloadWpa = wpaChanged || (forceApply && needSysWpa && expWpaSha.length() == 64);
+                if (needDownloadWpa) {
+                    byte[] gzB64 = downloadGitHubOtaFile("wpa_supplicant.gz.b64", 30000);
+                    newWpaBytes = gunzipBytes(decodeBase64(new String(gzB64, UTF8)));
+                    String dlWpaSha = sha256Hex(newWpaBytes);
+                    if (!expWpaSha.equalsIgnoreCase(dlWpaSha)) {
+                        throw new IOException("wpa_supplicant SHA-256 불일치 (" + dlWpaSha.substring(0, 8) + ")");
+                    }
+                }
+                byte[] newHostapdBytes = null;
+                boolean needDownloadHostapd = hostapdChanged || (forceApply && needSysHostapd && expHostapdSha.length() == 64);
+                if (needDownloadHostapd) {
+                    byte[] gzB64 = downloadGitHubOtaFile("hostapd.gz.b64", 30000);
+                    newHostapdBytes = gunzipBytes(decodeBase64(new String(gzB64, UTF8)));
+                    String dlHostapdSha = sha256Hex(newHostapdBytes);
+                    if (!expHostapdSha.equalsIgnoreCase(dlHostapdSha)) {
+                        throw new IOException("hostapd SHA-256 불일치 (" + dlHostapdSha.substring(0, 8) + ")");
+                    }
+                }
+
+                // 5. Backup & Atomic Replace (User config/hotspot.conf & saved_sta.conf are 100% untouched!)
                 if (localJar.isFile()) {
                     writeBytesAtomic(new File(dir, "bin/usbwifistatus.jar.bak"), readAllBytes(new FileInputStream(localJar)));
                 }
@@ -3494,19 +3572,37 @@ public class UsbWifiStatusMain {
                     localLaunch.setReadable(true, false);
                     localLaunch.setExecutable(true, false);
                 }
+                if (newWpaBytes != null) {
+                    writeBytesAtomic(localWpa, newWpaBytes);
+                    localWpa.setReadable(true, false);
+                    localWpa.setExecutable(true, false);
+                }
+                if (newHostapdBytes != null) {
+                    writeBytesAtomic(localHostapd, newHostapdBytes);
+                    localHostapd.setReadable(true, false);
+                    localHostapd.setExecutable(true, false);
+                }
                 writeBytesAtomic(new File(dir, "config/version.json"), verBytes);
-                writeBytesAtomic(new File(TMP_DIR_PATH, "ota_just_updated"), (remoteVer + "\n").getBytes(UTF8));
+                if (jarChanged || daemonChanged || launchChanged || forceApply) {
+                    writeBytesAtomic(new File(TMP_DIR_PATH, "ota_just_updated"), (remoteVer + "\n").getBytes(UTF8));
+                }
                 execCommandCapture(new String[]{"/system/bin/sh", "-c",
-                        "chmod 755 \"" + localDaemon.getAbsolutePath() + "\" \"" + localLaunch.getAbsolutePath() + "\" 2>/dev/null; "
+                        "chmod 755 \"" + localDaemon.getAbsolutePath() + "\" \"" + localLaunch.getAbsolutePath() + "\" \""
+                                + localWpa.getAbsolutePath() + "\" \"" + localHostapd.getAbsolutePath() + "\" 2>/dev/null; "
                                 + "chmod 644 \"" + localJar.getAbsolutePath() + "\" 2>/dev/null; "
                                 + "echo \"$(date) [OTA] Updated to v" + remoteVer + " (jar=" + expJarSha.substring(0, 8) + ")\" >> /data/local/tmp/usbwifi_hotspot/daemon.log 2>/dev/null"
                 }, 5);
 
                 otaUpdateAvailable = false;
                 otaStatusSummary = "v" + remoteVer + " 업데이트 완료!";
-                actionBannerMsg = "✅ GitHub v" + remoteVer + " 업데이트 완료! 2초 후 새 버전으로 자동 재시작합니다...";
+                actionBannerMsg = (newWpaBytes != null || newHostapdBytes != null) && !jarChanged && !forceApply
+                        ? "✅ Wi-Fi 폴백 모듈(wpa_supplicant/hostapd) 설치 완료! 데몬을 재시작합니다."
+                        : "✅ GitHub v" + remoteVer + " 업데이트 완료! 2초 후 새 버전으로 자동 재시작합니다...";
                 postToUi(REFRESH_TASK);
 
+                if (newWpaBytes != null || newHostapdBytes != null) {
+                    writeBytesAtomic(new File(TMP_DIR_PATH, "force_restart"), "1\n".getBytes(UTF8));
+                }
                 if (daemonChanged || forceApply) {
                     writeBytesAtomic(new File(TMP_DIR_PATH, "ota_reload_daemon"), "1\n".getBytes(UTF8));
                 }
@@ -3523,7 +3619,7 @@ public class UsbWifiStatusMain {
                     } catch (Throwable ignored) {
                     }
                     System.exit(0);
-                } else {
+                } else if (daemonChanged || launchChanged) {
                     markUpdateNotesSeen(dir, TMP_DIR_PATH, remoteVer);
                     showUpdateNotesNow(dir, 30L);
                 }
@@ -4910,6 +5006,45 @@ public class UsbWifiStatusMain {
         return bos.toByteArray();
     }
 
+    public static byte[] gunzipBytes(byte[] gz) throws IOException {
+        if (gz == null || gz.length == 0) {
+            throw new IOException("Empty gzip payload");
+        }
+        GZIPInputStream gis = null;
+        try {
+            gis = new GZIPInputStream(new ByteArrayInputStream(gz));
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(gz.length * 2);
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = gis.read(buf)) != -1) {
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } finally {
+            if (gis != null) try { gis.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    public static boolean needsFallbackWpaSupplicant(String dir) {
+        if (new File("/system/bin/wpa_supplicant").canExecute()) return false;
+        if (dir == null || dir.isEmpty()) return true;
+        File local = new File(dir, "bin/wpa_supplicant");
+        if (local.isFile() && !local.canExecute()) {
+            local.setExecutable(true, false);
+        }
+        return !local.canExecute();
+    }
+
+    public static boolean needsFallbackHostapd(String dir) {
+        if (new File("/system/bin/hostapd").canExecute()) return false;
+        if (dir == null || dir.isEmpty()) return true;
+        File local = new File(dir, "bin/hostapd");
+        if (local.isFile() && !local.canExecute()) {
+            local.setExecutable(true, false);
+        }
+        return !local.canExecute();
+    }
+
     private static boolean fileContainsText(File f, String needle) {
         if (f == null || !f.isFile() || needle == null || needle.isEmpty()) return false;
         BufferedReader br = null;
@@ -5980,7 +6115,26 @@ public class UsbWifiStatusMain {
             mockRoot.delete();
         }
 
-        System.out.println("USBWIFI STATUS UI SELF-TEST PASSED! (" + compact + ", mapHoldTests=OK, rtl8831buTests=OK, modeswitchTests=OK, staTests=OK, updatePopupTests=OK)");
+        try {
+            byte[] orig = "v2.0.12-static-binary-gzip-test\nline2".getBytes(UTF8);
+            ByteArrayOutputStream gzBos = new ByteArrayOutputStream();
+            GZIPOutputStream gzos = new GZIPOutputStream(gzBos);
+            gzos.write(orig);
+            gzos.close();
+            byte[] decodedGz = decodeBase64(encodeBase64(gzBos.toByteArray()));
+            byte[] ungz = gunzipBytes(decodedGz);
+            if (!sha256Hex(orig).equals(sha256Hex(ungz))) {
+                throw new AssertionError("gunzipBytes round-trip SHA mismatch");
+            }
+        } catch (IOException ioe) {
+            throw new AssertionError(ioe);
+        }
+        Map<String, String> jmap2 = parseJsonFlatMap("{\"version\":\"2.0.12\",\"sha256_wpa_supplicant\":\"aaaa\",\"sha256_hostapd\":\"bbbb\"}");
+        if (!"aaaa".equals(jmap2.get("sha256_wpa_supplicant")) || !"bbbb".equals(jmap2.get("sha256_hostapd"))) {
+            throw new AssertionError("parseJsonFlatMap failed for wpa/hostapd sha keys");
+        }
+
+        System.out.println("USBWIFI STATUS UI SELF-TEST PASSED! (" + compact + ", mapHoldTests=OK, rtl8831buTests=OK, modeswitchTests=OK, staTests=OK, updatePopupTests=OK, gzipTests=OK)");
         return 0;
     }
 

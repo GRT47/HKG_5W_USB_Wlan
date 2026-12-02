@@ -11,6 +11,7 @@ Target Hardware:
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ DEX_DIR = BUILD_DIR / "dex"
 PKG_SRC_DIR = BASE_DIR / "src" / "usbwifi-hotspot"
 USB_ROOT_DIR = BASE_DIR / "usb_root"
 MODULES_IN_DIR = BASE_DIR / "modules"
+BINS_IN_DIR = BASE_DIR / "bins"
 OTA_OUT_DIR = BASE_DIR.parent / "ota"
 OUTER_ZIP_PATH = BASE_DIR.parent / "HKG_5W_USBWifi_Hotspot.zip"
 
@@ -260,6 +262,40 @@ def verify_shell_compat(scripts: dict[str, str]) -> None:
     print(f"Verified Android 4.4 mksh shell compatibility across {len(scripts)} script(s)")
 
 
+def verify_native_bins(pkg_bin_dir: Path) -> None:
+    """Verify bundled fallback Wi-Fi daemons are static ELF32 ARMv7 binaries (no .so deps)."""
+    for name in ("wpa_supplicant", "hostapd"):
+        p = pkg_bin_dir / name
+        if not p.is_file():
+            raise RuntimeError(f"Missing required native binary: {p} (run native_build/build_wifi_daemons.sh)")
+        data = p.read_bytes()
+        if len(data) < 100_000:
+            raise RuntimeError(f"{name} unexpectedly small: {len(data)} bytes")
+        if data[:4] != b"\x7fELF" or data[4] != 1:
+            raise RuntimeError(f"{name} is not a 32-bit ELF executable")
+        e_machine = struct.unpack_from("<H", data, 18)[0]
+        if e_machine != 40:  # EM_ARM
+            raise RuntimeError(f"{name} is not ARM ELF (e_machine={e_machine})")
+        e_phoff, e_shoff, _, _, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<IIIHHHHHH", data, 28)
+        for i in range(e_phnum):
+            p_type = struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0]
+            if p_type == 3:  # PT_INTERP
+                raise RuntimeError(f"{name} is dynamically linked (PT_INTERP present)")
+        if e_shoff > 0 and e_shnum > 0 and e_shstrndx < e_shnum:
+            secs = [struct.unpack_from("<IIIIIIIIII", data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+            shstr = data[secs[e_shstrndx][4] : secs[e_shstrndx][4] + secs[e_shstrndx][5]]
+            sec_names = {shstr[s[0] : shstr.find(b"\x00", s[0])].decode("ascii", "ignore"): s for s in secs}
+            if ".interp" in sec_names:
+                raise RuntimeError(f"{name} contains .interp section (not static)")
+            if ".dynamic" in sec_names and ".dynstr" in sec_names:
+                dyn = sec_names[".dynamic"]
+                for off in range(dyn[4], dyn[4] + dyn[5], 8):
+                    d_tag = struct.unpack_from("<I", data, off)[0]
+                    if d_tag == 1:  # DT_NEEDED
+                        raise RuntimeError(f"{name} has DT_NEEDED shared library dependency")
+        print(f"Verified {name:18s}: size={len(data) // 1024:4d}KB, ELF32 ARMv7 static (0 shared deps)")
+
+
 def build() -> None:
     if PKG_SRC_DIR.exists():
         shutil.rmtree(PKG_SRC_DIR)
@@ -352,7 +388,7 @@ def build() -> None:
         "touch /data/local/tmp/usb_sta.list 2>/dev/null\n"
         "chown 1010:1010 /data/local/tmp/usb_sta.list 2>/dev/null\n"
         "chmod 666 /data/local/tmp/usb_sta.list 2>/dev/null\n"
-        "chmod 755 \"$APP_DIR/bin/launch.sh\" \"$APP_DIR/svc/usbwifi-hotspot-daemon.sh\" 2>/dev/null\n"
+        "chmod 755 \"$APP_DIR/bin/launch.sh\" \"$APP_DIR/svc/usbwifi-hotspot-daemon.sh\" \"$APP_DIR/bin/wpa_supplicant\" \"$APP_DIR/bin/hostapd\" 2>/dev/null\n"
         "setprop persist.sys.usbwifi.hotspot 1\n"
         "\n"
         "# Preserve any previous session logs onto USB stick BEFORE starting new session\n"
@@ -385,10 +421,12 @@ def build() -> None:
         "    done\n"
         "fi\n"
         "\n"
-        "# Build isolated hostapd_usb binary (redirects /data/misc/wifi/all_sta.list -> /data/local/tmp/usb_sta.list)\n"
-        "CLASSPATH=\"$APP_DIR/bin/usbwifistatus.jar\" /system/bin/app_process /system/bin com.hkg.usbwifi.UsbWifiStatusMain patch-hostapd /system/bin/hostapd \"$TMP_DIR/hostapd_usb\" >/dev/null 2>&1\n"
-        "[ ! -f \"$TMP_DIR/hostapd_usb\" ] && cp /system/bin/hostapd \"$TMP_DIR/hostapd_usb\" 2>/dev/null\n"
-        "chmod 755 \"$TMP_DIR/hostapd_usb\" 2>/dev/null\n"
+        "# Build isolated hostapd_usb binary when stock /system/bin/hostapd exists\n"
+        "if [ -x /system/bin/hostapd ]; then\n"
+        "    CLASSPATH=\"$APP_DIR/bin/usbwifistatus.jar\" /system/bin/app_process /system/bin com.hkg.usbwifi.UsbWifiStatusMain patch-hostapd /system/bin/hostapd \"$TMP_DIR/hostapd_usb\" >/dev/null 2>&1\n"
+        "    [ ! -f \"$TMP_DIR/hostapd_usb\" ] && cp /system/bin/hostapd \"$TMP_DIR/hostapd_usb\" 2>/dev/null\n"
+        "    chmod 755 \"$TMP_DIR/hostapd_usb\" 2>/dev/null\n"
+        "fi\n"
         "\n"
         "# Stop existing daemon/UI using pure mksh (no busybox pkill/tr dependency)\n"
         "for _pf in daemon.pid ui_java.pid; do\n"
@@ -408,7 +446,7 @@ def build() -> None:
         "            ;;\n"
         "    esac\n"
         "done\n"
-        "rm -f \"$TMP_DIR/ui_java.lock\" 2>/dev/null\n"
+        "rm -rf \"$TMP_DIR/ui_java.lock\" \"$TMP_DIR/daemon.lockdir\" 2>/dev/null\n"
         "sleep 1\n"
         "/system/bin/sh \"$APP_DIR/svc/usbwifi-hotspot-daemon.sh\" </dev/null >>\"$TMP_DIR/daemon_stdout.log\" 2>&1 &\n"
         "CLASSPATH=\"$APP_DIR/bin/usbwifistatus.jar\" /system/bin/app_process /system/bin com.hkg.usbwifi.UsbWifiStatusMain daemon \"$APP_DIR\" </dev/null >>\"$TMP_DIR/ui.log\" 2>&1 &\n"
@@ -417,7 +455,7 @@ def build() -> None:
         "if [ -d /storage/usb0 ]; then\n"
         "    ULOG=\"/storage/usb0/usbwifi_hotspot_log\"\n"
         "    mkdir -p \"$ULOG\" 2>/dev/null\n"
-        "    echo \"Installed v2.0.11 at $(date)\" > \"$ULOG/install_ok.txt\" 2>/dev/null\n"
+        "    echo \"Installed v2.0.12 at $(date)\" > \"$ULOG/install_ok.txt\" 2>/dev/null\n"
         "    cp \"$TMP_DIR/\"*.log \"$ULOG/\" 2>/dev/null\n"
         "    cp \"$TMP_DIR/\"*.txt \"$ULOG/\" 2>/dev/null\n"
         "    for _cf in \"$TMP_DIR/\"*.conf; do\n"
@@ -475,7 +513,7 @@ def build() -> None:
         "        *usbwifi_hotspot/*) kill \"$_p\" 2>/dev/null ;;\n"
         "    esac\n"
         "done\n"
-        "rm -f \"$TMP_DIR/ui_java.lock\" 2>/dev/null\n"
+        "rm -rf \"$TMP_DIR/ui_java.lock\" \"$TMP_DIR/daemon.lockdir\" 2>/dev/null\n"
         "sleep 1\n"
         "rmmod 88x2bu 2>/dev/null\n"
         "rmmod 8851bu 2>/dev/null\n"
@@ -536,7 +574,7 @@ def build() -> None:
     # 6. Background service daemon (svc/usbwifi-hotspot-daemon.sh)
     daemon_sh = (
         "#!/system/bin/sh\n"
-        "# USB Wireless LAN Card Hotspot (AP) & Client (STA) Daemon for HKG Gen5W (v2.0.11)\n"
+        "# USB Wireless LAN Card Hotspot (AP) & Client (STA) Daemon for HKG Gen5W (v2.0.12)\n"
         "export PATH=/data/nemesis/bin:/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin\n"
         "export LD_LIBRARY_PATH=/vendor/lib:/system/lib\n"
         "export ANDROID_ROOT=/system\n"
@@ -572,7 +610,32 @@ def build() -> None:
         "    done\n"
         "fi\n"
         "\n"
-        "# Single-instance guard (pure mksh: checks both daemon.pid and all /proc/[0-9]*/fd/1)\n"
+        "# Atomic singleton lock + /proc guard (prevents duplicate concurrent daemon launches)\n"
+        "if mkdir \"$TMP_DIR/daemon.lockdir\" 2>/dev/null; then\n"
+        "    echo \"$$\" > \"$TMP_DIR/daemon.lockdir/pid\" 2>/dev/null\n"
+        "else\n"
+        "    _ld_pid=\"\"\n"
+        "    [ -f \"$TMP_DIR/daemon.lockdir/pid\" ] && read -r _ld_pid < \"$TMP_DIR/daemon.lockdir/pid\" 2>/dev/null\n"
+        "    [ -z \"$_ld_pid\" ] && [ -f \"$TMP_DIR/daemon.pid\" ] && read -r _ld_pid < \"$TMP_DIR/daemon.pid\" 2>/dev/null\n"
+        "    if [ \"$_ld_pid\" = \"$$\" ]; then\n"
+        "        echo \"$$\" > \"$TMP_DIR/daemon.lockdir/pid\" 2>/dev/null\n"
+        "    elif [ -n \"$_ld_pid\" ] && [ -d \"/proc/$_ld_pid\" ] && kill -0 \"$_ld_pid\" 2>/dev/null; then\n"
+        "        exit 0\n"
+        "    else\n"
+        "        sleep 1\n"
+        "        _ld_pid=\"\"\n"
+        "        [ -f \"$TMP_DIR/daemon.lockdir/pid\" ] && read -r _ld_pid < \"$TMP_DIR/daemon.lockdir/pid\" 2>/dev/null\n"
+        "        if [ -n \"$_ld_pid\" ] && [ -d \"/proc/$_ld_pid\" ] && kill -0 \"$_ld_pid\" 2>/dev/null; then\n"
+        "            exit 0\n"
+        "        fi\n"
+        "        rm -rf \"$TMP_DIR/daemon.lockdir\" 2>/dev/null\n"
+        "        if mkdir \"$TMP_DIR/daemon.lockdir\" 2>/dev/null; then\n"
+        "            echo \"$$\" > \"$TMP_DIR/daemon.lockdir/pid\" 2>/dev/null\n"
+        "        else\n"
+        "            exit 0\n"
+        "        fi\n"
+        "    fi\n"
+        "fi\n"
         "if [ -f \"$TMP_DIR/daemon.pid\" ]; then\n"
         "    read -r _old_dpid < \"$TMP_DIR/daemon.pid\" 2>/dev/null\n"
         "    if [ -n \"$_old_dpid\" ] && [ \"$_old_dpid\" != \"$$\" ] && [ -d \"/proc/$_old_dpid\" ] && kill -0 \"$_old_dpid\" 2>/dev/null; then\n"
@@ -599,7 +662,7 @@ def build() -> None:
         "exec >>\"$TMP_DIR/daemon_stdout.log\" 2>&1\n"
         "echo \"$$\" > \"$TMP_DIR/daemon.pid\" 2>/dev/null\n"
         "# Clear any stale one-shot trigger files left over across reboots\n"
-        "rm -f \"$TMP_DIR/force_restart\" \"$TMP_DIR/ota_reload_daemon\" \"$TMP_DIR/trigger_scan\" \"$TMP_DIR/disconnect_sta\" \"$TMP_DIR/sta_paused\" \"$TMP_DIR/trigger_modeswitch\" \"$TMP_DIR/modeswitch_done\" \"$TMP_DIR/wpa_ctrl_req\" \"$TMP_DIR/wpa_ctrl_done\" 2>/dev/null\n"
+        "rm -f \"$TMP_DIR/force_restart\" \"$TMP_DIR/ota_reload_daemon\" \"$TMP_DIR/trigger_scan\" \"$TMP_DIR/disconnect_sta\" \"$TMP_DIR/sta_paused\" \"$TMP_DIR/trigger_modeswitch\" \"$TMP_DIR/modeswitch_done\" \"$TMP_DIR/wpa_ctrl_req\" \"$TMP_DIR/wpa_ctrl_done\" \"$TMP_DIR/daemon_error.txt\" 2>/dev/null\n"
         "\n"
         "# Stock Android 4.4.2 mksh has no 'printf' builtin/binary; use 'print -r' on mksh.\n"
         "raw_print() {\n"
@@ -917,6 +980,7 @@ def build() -> None:
         "\n"
         "# Keep the wpa_supplicant logcat streamer alive (restart if it died or PID reused)\n"
         "ensure_wpa_log_streamer() {\n"
+        "    [ -x /system/bin/wpa_supplicant ] || return 0\n"
         "    local _lp=\"\" _lfd=\"\"\n"
         "    read -r _lp < \"$TMP_DIR/wpa_logcat.pid\" 2>/dev/null\n"
         "    if [ -n \"$_lp\" ] && [ -d \"/proc/$_lp\" ]; then\n"
@@ -1101,6 +1165,10 @@ def build() -> None:
         "    log_info \"Stopping USB Wi-Fi service\"\n"
         "    stop_ap_daemons\n"
         "    stop_sta_daemons\n"
+        "    if [ -f \"$TMP_DIR/daemon.lockdir/pid\" ]; then\n"
+        "        read -r _lp < \"$TMP_DIR/daemon.lockdir/pid\" 2>/dev/null\n"
+        "        [ \"$_lp\" = \"$$\" ] && rm -rf \"$TMP_DIR/daemon.lockdir\" 2>/dev/null\n"
+        "    fi\n"
         "    rm -f \"$TMP_DIR/daemon.pid\" 2>/dev/null\n"
         "    exit 0\n"
         "}\n"
@@ -1198,7 +1266,7 @@ def build() -> None:
         "                        (\n"
         "                            echo 0 > \"$_d/authorized\" 2>/dev/null\n"
         "                            sleep 1\n"
-        "                            echo 1 > \"$_d/authorized\" 2>/dev/null\n"
+        "                            [ -w \"$_d/authorized\" ] && echo 1 > \"$_d/authorized\" 2>/dev/null\n"
         "                        ) &\n"
         "                        _mw=$!\n"
         "                        for _bw in 1 2 3; do\n"
@@ -1272,6 +1340,7 @@ def build() -> None:
         "STA_POLL_TICK=0\n"
         "STA_HAS_NETWORKS=0\n"
         "STA_ACTIVE_NET=\"\"\n"
+        "MISSING_BIN_BACKOFF=0\n"
         "\n"
         "load_single_ko() {\n"
         "    local _mbase=\"$1\" _plat _target_ko _all_args\n"
@@ -1370,19 +1439,64 @@ def build() -> None:
         "    return 1\n"
         "}\n"
         "\n"
-        "ensure_hostapd_usb_binary() {\n"
-        "    if [ ! -x \"$TMP_DIR/hostapd_usb\" ]; then\n"
-        "        CLASSPATH=\"$APP_DIR/bin/usbwifistatus.jar\" /system/bin/app_process /system/bin com.hkg.usbwifi.UsbWifiStatusMain patch-hostapd /system/bin/hostapd \"$TMP_DIR/hostapd_usb\" >/dev/null 2>&1\n"
-        "        if [ ! -f \"$TMP_DIR/hostapd_usb\" ]; then\n"
-        "            cp /system/bin/hostapd \"$TMP_DIR/hostapd_usb\" 2>/dev/null\n"
+        "resolve_wpa_bin() {\n"
+        "    if [ -x /system/bin/wpa_supplicant ]; then\n"
+        "        echo \"/system/bin/wpa_supplicant\"\n"
+        "        return 0\n"
+        "    fi\n"
+        "    if [ -f \"$APP_DIR/bin/wpa_supplicant\" ]; then\n"
+        "        [ -x \"$APP_DIR/bin/wpa_supplicant\" ] || chmod 755 \"$APP_DIR/bin/wpa_supplicant\" 2>/dev/null\n"
+        "        if [ -x \"$APP_DIR/bin/wpa_supplicant\" ]; then\n"
+        "            echo \"$APP_DIR/bin/wpa_supplicant\"\n"
+        "            return 0\n"
         "        fi\n"
-        "        chmod 755 \"$TMP_DIR/hostapd_usb\" 2>/dev/null\n"
+        "    fi\n"
+        "    return 1\n"
+        "}\n"
+        "\n"
+        "ensure_hostapd_usb_binary() {\n"
+        "    if [ -x /system/bin/hostapd ]; then\n"
+        "        if [ ! -x \"$TMP_DIR/hostapd_usb\" ]; then\n"
+        "            CLASSPATH=\"$APP_DIR/bin/usbwifistatus.jar\" /system/bin/app_process /system/bin com.hkg.usbwifi.UsbWifiStatusMain patch-hostapd /system/bin/hostapd \"$TMP_DIR/hostapd_usb\" >/dev/null 2>&1\n"
+        "            if [ ! -f \"$TMP_DIR/hostapd_usb\" ]; then\n"
+        "                cp /system/bin/hostapd \"$TMP_DIR/hostapd_usb\" 2>/dev/null\n"
+        "            fi\n"
+        "            chmod 755 \"$TMP_DIR/hostapd_usb\" 2>/dev/null\n"
+        "        fi\n"
+        "    elif [ -f \"$APP_DIR/bin/hostapd\" ]; then\n"
+        "        [ -x \"$APP_DIR/bin/hostapd\" ] || chmod 755 \"$APP_DIR/bin/hostapd\" 2>/dev/null\n"
         "    fi\n"
         "}\n"
         "\n"
+        "resolve_hostapd_bin() {\n"
+        "    ensure_hostapd_usb_binary >/dev/null 2>&1\n"
+        "    if [ -x /system/bin/hostapd ] && [ -x \"$TMP_DIR/hostapd_usb\" ]; then\n"
+        "        echo \"$TMP_DIR/hostapd_usb\"\n"
+        "        return 0\n"
+        "    fi\n"
+        "    if [ -f \"$APP_DIR/bin/hostapd\" ]; then\n"
+        "        [ -x \"$APP_DIR/bin/hostapd\" ] || chmod 755 \"$APP_DIR/bin/hostapd\" 2>/dev/null\n"
+        "        if [ -x \"$APP_DIR/bin/hostapd\" ]; then\n"
+        "            echo \"$APP_DIR/bin/hostapd\"\n"
+        "            return 0\n"
+        "        fi\n"
+        "    fi\n"
+        "    return 1\n"
+        "}\n"
+        "\n"
         "start_hotspot_on_iface() {\n"
-        "    local _iface=\"$1\" _hpid\n"
+        "    local _iface=\"$1\" _hpid _hap_bin\n"
         "    load_config\n"
+        "    _hap_bin=\"$(resolve_hostapd_bin)\"\n"
+        "    if [ -z \"$_hap_bin\" ]; then\n"
+        "        if [ \"$MISSING_BIN_BACKOFF\" = \"0\" ]; then\n"
+        "            log_info \"ERROR: hostapd not found (/system/bin/hostapd and bundled fallback missing)\"\n"
+        "        fi\n"
+        "        echo \"missing_hostapd\" > \"$TMP_DIR/daemon_error.txt\" 2>/dev/null\n"
+        "        MISSING_BIN_BACKOFF=6\n"
+        "        save_active_snapshot\n"
+        "        return 1\n"
+        "    fi\n"
         "    local _ip=\"$AP_IP\"\n"
         "    local _dstart=\"$DHCP_START\"\n"
         "    local _dend=\"$DHCP_END\"\n"
@@ -1457,17 +1571,26 @@ def build() -> None:
         "    touch \"$TMP_DIR/hostapd.log\" 2>/dev/null\n"
         "    chmod 666 \"$TMP_DIR/hostapd.log\" 2>/dev/null\n"
         "\n"
-        "    \"$TMP_DIR/hostapd_usb\" -e \"$WIFI_WORK_DIR/entropy.bin\" \"$WIFI_WORK_DIR/hostapd.conf\" >> \"$TMP_DIR/hostapd.log\" 2>&1 &\n"
+        "    \"$_hap_bin\" -e \"$WIFI_WORK_DIR/entropy.bin\" \"$WIFI_WORK_DIR/hostapd.conf\" >> \"$TMP_DIR/hostapd.log\" 2>&1 &\n"
         "    _hpid=$!\n"
         "    echo \"$_hpid\" > \"$TMP_DIR/hostapd.pid\"\n"
         "    sleep 2\n"
         "    if [ ! -d \"/proc/$_hpid\" ]; then\n"
         "        log_info \"WARN: hostapd exited immediately -> retrying with hostapd.conf 0644\"\n"
         "        chmod 644 \"$WIFI_WORK_DIR/hostapd.conf\" 2>/dev/null\n"
-        "        \"$TMP_DIR/hostapd_usb\" -e \"$WIFI_WORK_DIR/entropy.bin\" \"$WIFI_WORK_DIR/hostapd.conf\" >> \"$TMP_DIR/hostapd.log\" 2>&1 &\n"
-        "        echo $! > \"$TMP_DIR/hostapd.pid\"\n"
+        "        \"$_hap_bin\" -e \"$WIFI_WORK_DIR/entropy.bin\" \"$WIFI_WORK_DIR/hostapd.conf\" >> \"$TMP_DIR/hostapd.log\" 2>&1 &\n"
+        "        _hpid=$!\n"
+        "        echo \"$_hpid\" > \"$TMP_DIR/hostapd.pid\"\n"
         "        sleep 2\n"
         "    fi\n"
+        "    if [ ! -d \"/proc/$_hpid\" ]; then\n"
+        "        log_info \"ERROR: hostapd failed to stay running (bin=$_hap_bin)\"\n"
+        "        echo \"hostapd_start_failed\" > \"$TMP_DIR/daemon_error.txt\" 2>/dev/null\n"
+        "        save_active_snapshot\n"
+        "        return 1\n"
+        "    fi\n"
+        "    rm -f \"$TMP_DIR/daemon_error.txt\" 2>/dev/null\n"
+        "    MISSING_BIN_BACKOFF=0\n"
         "\n"
         "    # Re-ensure IP address in case hostapd reset interface state on startup\n"
         "    if ! ip -4 addr show dev \"$_iface\" 2>/dev/null | grep -q \"$_ip/\"; then\n"
@@ -1616,13 +1739,13 @@ def build() -> None:
         "    fi\n"
         "    sleep 1\n"
         "\n"
-        "    log_info \"SoftAP active on $_iface ($_ip/$AP_PREFIX, SSID=$AP_SSID, DNS=$_dns_list)\"\n"
+        "    log_info \"SoftAP active on $_iface ($_ip/$AP_PREFIX, SSID=$AP_SSID, DNS=$_dns_list, bin=$_hap_bin)\"\n"
         "    save_active_snapshot\n"
         "    sync_logs_to_usb\n"
         "}\n"
         "\n"
         "start_sta_on_iface() {\n"
-        "    local _iface=\"$1\" _prio=100 _s_line _s_ssid _s_pass _wpid _has_net=0 _tab _cr\n"
+        "    local _iface=\"$1\" _prio=100 _s_line _s_ssid _s_pass _wpid _has_net=0 _tab _cr _wpa_bin\n"
         "    _tab=\"\t\"\n"
         "    if [ -n \"${KSH_VERSION:-}\" ]; then\n"
         "        _cr=\"$(print -n '\\r')\"\n"
@@ -1630,6 +1753,16 @@ def build() -> None:
         "        _cr=\"$(printf '\\r')\"\n"
         "    fi\n"
         "    load_config\n"
+        "    _wpa_bin=\"$(resolve_wpa_bin)\"\n"
+        "    if [ -z \"$_wpa_bin\" ]; then\n"
+        "        if [ \"$MISSING_BIN_BACKOFF\" = \"0\" ]; then\n"
+        "            log_info \"ERROR: wpa_supplicant not found (/system/bin/wpa_supplicant and bundled fallback missing)\"\n"
+        "        fi\n"
+        "        echo \"missing_wpa_supplicant\" > \"$TMP_DIR/daemon_error.txt\" 2>/dev/null\n"
+        "        MISSING_BIN_BACKOFF=6\n"
+        "        save_active_snapshot\n"
+        "        return 1\n"
+        "    fi\n"
         "    stop_ap_daemons\n"
         "    stop_sta_daemons\n"
         "\n"
@@ -1705,20 +1838,31 @@ def build() -> None:
         "    # Stream wpa_supplicant's logcat output continuously: the head unit's logcat ring buffer is tiny,\n"
         "    # so periodic \"logcat -d\" dumps lose association / 4-way handshake / disconnect reasons.\n"
         "    : > \"$TMP_DIR/wpa_supplicant.log\" 2>/dev/null\n"
-        "    logcat -v time -s wpa_supplicant:V >> \"$TMP_DIR/wpa_supplicant.log\" 2>/dev/null &\n"
-        "    echo $! > \"$TMP_DIR/wpa_logcat.pid\"\n"
+        "    if [ \"$_wpa_bin\" = \"/system/bin/wpa_supplicant\" ]; then\n"
+        "        logcat -v time -s wpa_supplicant:V >> \"$TMP_DIR/wpa_supplicant.log\" 2>/dev/null &\n"
+        "        echo $! > \"$TMP_DIR/wpa_logcat.pid\"\n"
+        "    fi\n"
         "    # -d (diagnostic): logs scan results and why each BSS is skipped (\"skip - ...\") / auth failures\n"
-        "    /system/bin/wpa_supplicant -d -Dnl80211 -i\"$_iface\" -c\"$WIFI_WORK_DIR/wpa_supplicant.conf\" >>\"$TMP_DIR/wpa_supplicant.log\" 2>&1 &\n"
+        "    \"$_wpa_bin\" -d -Dnl80211 -i\"$_iface\" -c\"$WIFI_WORK_DIR/wpa_supplicant.conf\" >>\"$TMP_DIR/wpa_supplicant.log\" 2>&1 &\n"
         "    _wpid=$!\n"
         "    echo \"$_wpid\" > \"$TMP_DIR/wpa_supplicant.pid\"\n"
         "    sleep 2\n"
         "    if [ ! -d \"/proc/$_wpid\" ]; then\n"
         "        log_info \"WARN: wpa_supplicant exited immediately -> retrying with wpa_supplicant.conf 0644\"\n"
         "        chmod 644 \"$WIFI_WORK_DIR/wpa_supplicant.conf\" 2>/dev/null\n"
-        "        /system/bin/wpa_supplicant -d -Dnl80211 -i\"$_iface\" -c\"$WIFI_WORK_DIR/wpa_supplicant.conf\" >>\"$TMP_DIR/wpa_supplicant.log\" 2>&1 &\n"
-        "        echo $! > \"$TMP_DIR/wpa_supplicant.pid\"\n"
+        "        \"$_wpa_bin\" -d -Dnl80211 -i\"$_iface\" -c\"$WIFI_WORK_DIR/wpa_supplicant.conf\" >>\"$TMP_DIR/wpa_supplicant.log\" 2>&1 &\n"
+        "        _wpid=$!\n"
+        "        echo \"$_wpid\" > \"$TMP_DIR/wpa_supplicant.pid\"\n"
         "        sleep 2\n"
         "    fi\n"
+        "    if [ ! -d \"/proc/$_wpid\" ]; then\n"
+        "        log_info \"ERROR: wpa_supplicant failed to stay running (bin=$_wpa_bin)\"\n"
+        "        echo \"wpa_start_failed\" > \"$TMP_DIR/daemon_error.txt\" 2>/dev/null\n"
+        "        save_active_snapshot\n"
+        "        return 1\n"
+        "    fi\n"
+        "    rm -f \"$TMP_DIR/daemon_error.txt\" 2>/dev/null\n"
+        "    MISSING_BIN_BACKOFF=0\n"
         "    STA_KICK_TICK=0\n"
         "    STA_DISCONN_TICKS=0\n"
         "    STA_POLL_TICK=0\n"
@@ -1740,7 +1884,7 @@ def build() -> None:
         "        [ -f \"$_rproc/ap_info\" ] && cat \"$_rproc/ap_info\" > \"$TMP_DIR/sta_ap_info.txt\" 2>/dev/null\n"
         "        [ -f \"$_rproc/rx_signal\" ] && cat \"$_rproc/rx_signal\" > \"$TMP_DIR/sta_rx_signal.txt\" 2>/dev/null\n"
         "    done\n"
-        "    log_info \"Client (STA) wpa_supplicant started on $_iface\"\n"
+        "    log_info \"Client (STA) wpa_supplicant started on $_iface (bin=$_wpa_bin)\"\n"
         "    save_active_snapshot\n"
         "}\n"
         "\n"
@@ -1968,7 +2112,7 @@ def build() -> None:
         "while true; do\n"
         "    ensure_ui_daemon_running\n"
         "    if [ -f \"$TMP_DIR/ota_reload_daemon\" ]; then\n"
-        "        rm -f \"$TMP_DIR/ota_reload_daemon\" \"$TMP_DIR/daemon.pid\" 2>/dev/null\n"
+        "        rm -rf \"$TMP_DIR/ota_reload_daemon\" \"$TMP_DIR/daemon.pid\" \"$TMP_DIR/daemon.lockdir\" 2>/dev/null\n"
         "        log_info \"OTA update applied -> re-executing usbwifi-hotspot-daemon.sh\"\n"
         "        exec /system/bin/sh \"$APP_DIR/svc/usbwifi-hotspot-daemon.sh\"\n"
         "    fi\n"
@@ -1977,6 +2121,7 @@ def build() -> None:
         "        log_info \"Mode switch / restart requested via UI dashboard\"\n"
         "        load_config\n"
         "        INSMOD_FAILED=0\n"
+        "        MISSING_BIN_BACKOFF=0\n"
         "        stop_ap_daemons\n"
         "        stop_sta_daemons\n"
         "        ACTIVE_IFACE=\"\"\n"
@@ -2013,8 +2158,12 @@ def build() -> None:
         "            if [ -n \"$_iface\" ]; then\n"
         "                if [ \"$WIFI_MODE\" = \"sta\" ]; then\n"
         "                    if ! is_sta_healthy \"$_iface\"; then\n"
-        "                        ACTIVE_IFACE=\"$_iface\"\n"
-        "                        start_sta_on_iface \"$_iface\"\n"
+        "                        if [ \"$MISSING_BIN_BACKOFF\" -gt 0 ] && ! resolve_wpa_bin >/dev/null 2>&1; then\n"
+        "                            MISSING_BIN_BACKOFF=$((MISSING_BIN_BACKOFF - 1))\n"
+        "                        else\n"
+        "                            ACTIVE_IFACE=\"$_iface\"\n"
+        "                            start_sta_on_iface \"$_iface\"\n"
+        "                        fi\n"
         "                    else\n"
         "                        SNAP_TICK=$((SNAP_TICK + 1))\n"
         "                        if [ \"$SNAP_TICK\" -ge 12 ]; then\n"
@@ -2024,8 +2173,12 @@ def build() -> None:
         "                    fi\n"
         "                else\n"
         "                    if ! is_ap_healthy \"$_iface\"; then\n"
-        "                        ACTIVE_IFACE=\"$_iface\"\n"
-        "                        start_hotspot_on_iface \"$_iface\"\n"
+        "                        if [ \"$MISSING_BIN_BACKOFF\" -gt 0 ] && ! resolve_hostapd_bin >/dev/null 2>&1; then\n"
+        "                            MISSING_BIN_BACKOFF=$((MISSING_BIN_BACKOFF - 1))\n"
+        "                        else\n"
+        "                            ACTIVE_IFACE=\"$_iface\"\n"
+        "                            start_hotspot_on_iface \"$_iface\"\n"
+        "                        fi\n"
         "                    else\n"
         "                        SNAP_TICK=$((SNAP_TICK + 1))\n"
         "                        if [ \"$SNAP_TICK\" -ge 12 ]; then\n"
@@ -2085,7 +2238,16 @@ def build() -> None:
         for ko_file in sorted(MODULES_IN_DIR.glob("*.ko")):
             shutil.copy2(ko_file, pkg_mod_dir / ko_file.name)
 
+    # Copy compiled static ARMv7 fallback Wi-Fi binaries (used when /system/bin lacks them)
+    pkg_bin_dir = PKG_SRC_DIR / "bin"
+    pkg_bin_dir.mkdir(parents=True, exist_ok=True)
+    for bname in ("wpa_supplicant", "hostapd"):
+        src_bin = BINS_IN_DIR / bname
+        if src_bin.is_file():
+            shutil.copy2(src_bin, pkg_bin_dir / bname)
+
     verify_kernel_modules(pkg_mod_dir)
+    verify_native_bins(pkg_bin_dir)
     verify_shell_compat(
         {
             "usbwifi-hotspot-daemon.sh": daemon_sh,
@@ -2099,25 +2261,31 @@ def build() -> None:
     jar_bytes = stage_jar.read_bytes()
     daemon_bytes = (PKG_SRC_DIR / "svc" / "usbwifi-hotspot-daemon.sh").read_bytes()
     launch_bytes = (PKG_SRC_DIR / "bin" / "launch.sh").read_bytes()
+    wpa_bytes = (pkg_bin_dir / "wpa_supplicant").read_bytes()
+    hap_bytes = (pkg_bin_dir / "hostapd").read_bytes()
 
     sha256_jar = hashlib.sha256(jar_bytes).hexdigest()
     sha256_daemon = hashlib.sha256(daemon_bytes).hexdigest()
     sha256_launch = hashlib.sha256(launch_bytes).hexdigest()
+    sha256_wpa = hashlib.sha256(wpa_bytes).hexdigest()
+    sha256_hap = hashlib.sha256(hap_bytes).hexdigest()
 
     version_manifest = json.dumps(
         {
-            "version": "2.0.11",
+            "version": "2.0.12",
             "repo": "GRT47/HKG_5W_USB_Wlan",
             "branch": "main",
             "sha256_jar": sha256_jar,
             "sha256_daemon": sha256_daemon,
             "sha256_launch": sha256_launch,
-            "description": "HKG Gen5W USB Wi-Fi Hotspot & Client Dual Mode (v2.0.11: Fix STA connecting hang caused by missing printf/usleep/head on stock Android 4.4.2 mksh, plus REASSOCIATE kick & POLL throttle)",
+            "sha256_wpa_supplicant": sha256_wpa,
+            "sha256_hostapd": sha256_hap,
+            "description": "HKG Gen5W USB Wi-Fi Hotspot & Client Dual Mode (v2.0.12: Bundle static ARMv7 wpa_supplicant & hostapd fallback for Wi-Fi-less Gen5W trims + auto-OTA delivery, atomic daemon lock & missing-binary UI)",
             "release_notes": (
-                "• Wi-Fi 클라이언트 모드 연결 시 '연결 중'에서 멈추던 현상 해결 (Android 4.4 mksh 쉘 호환 수정)\n"
-                "• 순정 쉘에 printf/usleep/head 명령이 없어 wpa_supplicant.conf 설정이 비어있던 문제 수정\n"
-                "• wpa_ctrl 소켓 REASSOCIATE 우선 시도 및 10초 지연 제거로 연결 속도 개선\n"
-                "• Wi-Fi 검색·신호 폴링 최적화 및 패키지 빌드 쉘 호환성 자동 검증 추가"
+                "• 순정 Wi-Fi 미탑재 헤드유닛(일본 등)용 정적 wpa_supplicant/hostapd 자동 폴백 및 OTA 자동 설치\n"
+                "• 시스템 바이너리 부재 시 '연결 중' 무한 대기 대신 모듈 미설치 안내 및 백오프 적용\n"
+                "• 데몬 중복 실행 레이스 방지(원자적 락) 및 sysfs authorized 경고 억제\n"
+                "• 순정 Wi-Fi 탑재 차량은 기존과 동일하게 /system/bin 순정 바이너리 우선 사용"
             ),
         },
         indent=2,
@@ -2137,14 +2305,34 @@ def build() -> None:
     b64_lines = "\n".join(b64_raw[i : i + 76] for i in range(0, len(b64_raw), 76)) + "\n"
     write_lf(OTA_OUT_DIR / "usbwifistatus.b64", b64_lines)
 
+    for bname, braw in (("wpa_supplicant", wpa_bytes), ("hostapd", hap_bytes)):
+        gz_raw = gzip.compress(braw, compresslevel=9, mtime=0)
+        gb64 = base64.b64encode(gz_raw).decode("ascii")
+        glines = "\n".join(gb64[i : i + 76] for i in range(0, len(gb64), 76)) + "\n"
+        write_lf(OTA_OUT_DIR / f"{bname}.gz.b64", glines)
+
     # Inner NEMESIS package zip (usb_root/packages/usbwifi.hotspot.zip)
     inner_zip_path = USB_ROOT_DIR / "packages" / "usbwifi.hotspot.zip"
     inner_zip_path.parent.mkdir(parents=True, exist_ok=True)
+    exec_arcs = {
+        "bin/wpa_supplicant",
+        "bin/hostapd",
+        "bin/launch.sh",
+        "svc/usbwifi-hotspot-daemon.sh",
+        "scripts/post.sh",
+        "scripts/preun.sh",
+    }
     with zipfile.ZipFile(inner_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file_path in sorted(PKG_SRC_DIR.rglob("*")):
             if file_path.is_file():
                 arcname = file_path.relative_to(PKG_SRC_DIR).as_posix()
-                zf.write(file_path, arcname)
+                if arcname in exec_arcs:
+                    zinfo = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
+                    zinfo.compress_type = zipfile.ZIP_DEFLATED
+                    zinfo.external_attr = 0o100755 << 16
+                    zf.writestr(zinfo, file_path.read_bytes())
+                else:
+                    zf.write(file_path, arcname)
 
     # USB root descriptor (usb_root/NEMESIS.data)
     usb_meta = (

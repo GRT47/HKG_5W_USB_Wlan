@@ -1,10 +1,12 @@
 {
-  "version": "2.0.11",
+  "version": "2.0.12",
   "repo": "GRT47/HKG_5W_USB_Wlan",
   "branch": "main",
-  "sha256_jar": "2db667e271b6997f0353781cb1d393e8ba3d7cb27c44d25704cbd913e88060c4",
-  "sha256_daemon": "e246dfd9f3de746cf3270ce1dd3fa68e03a9eddacba38a8b3aba68353f15ab55",
+  "sha256_jar": "9a6099eed5d94119c7747e936c655c94f33310e6434c5eb9baf4abd9b7fb79f0",
+  "sha256_daemon": "da9af46f1d67cb59762bcc8cdad202aa14e588204c8bf8b1279bdccc0ecd5a03",
   "sha256_launch": "f178706c82d54480db7ed44041ffeaa2e9ea3e958ac1600dc850a4d385c4f9f4",
-  "description": "HKG Gen5W USB Wi-Fi Hotspot & Client Dual Mode (v2.0.11: Fix STA connecting hang caused by missing printf/usleep/head on stock Android 4.4.2 mksh, plus REASSOCIATE kick & POLL throttle)",
-  "release_notes": "• Wi-Fi 클라이언트 모드 연결 시 '연결 중'에서 멈추던 현상 해결 (Android 4.4 mksh 쉘 호환 수정)\n• 순정 쉘에 printf/usleep/head 명령이 없어 wpa_supplicant.conf 설정이 비어있던 문제 수정\n• wpa_ctrl 소켓 REASSOCIATE 우선 시도 및 10초 지연 제거로 연결 속도 개선\n• Wi-Fi 검색·신호 폴링 최적화 및 패키지 빌드 쉘 호환성 자동 검증 추가"
+  "sha256_wpa_supplicant": "4bd97c6dfee9f7d3478d0fdc50baa4a3db890f9c12169ae227945c9f855b51a0",
+  "sha256_hostapd": "8da57b87642c874d44853ee1a523d8f74849e617bae7b1a3159002aeaccc61cc",
+  "description": "HKG Gen5W USB Wi-Fi Hotspot & Client Dual Mode (v2.0.12: Bundle static ARMv7 wpa_supplicant & hostapd fallback for Wi-Fi-less Gen5W trims + auto-OTA delivery, atomic daemon lock & missing-binary UI)",
+  "release_notes": "• 순정 Wi-Fi 미탑재 헤드유닛(일본 등)용 정적 wpa_supplicant/hostapd 자동 폴백 및 OTA 자동 설치\n• 시스템 바이너리 부재 시 '연결 중' 무한 대기 대신 모듈 미설치 안내 및 백오프 적용\n• 데몬 중복 실행 레이스 방지(원자적 락) 및 sysfs authorized 경고 억제\n• 순정 Wi-Fi 탑재 차량은 기존과 동일하게 /system/bin 순정 바이너리 우선 사용"
 }

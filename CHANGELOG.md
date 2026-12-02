@@ -5,6 +5,22 @@ HKG Gen5W USB Wi-Fi Hotspot (AP) & Client (STA) Enabler의 버전별 변경 사�
 
 ---
 
+## v2.0.12 — 2026-12-03
+
+### 수정 (순정 Wi-Fi 미탑재 차량 지원 및 데몬 안정화)
+- **순정 `/system/bin/wpa_supplicant` · `hostapd` 부재 차량 연결 멈춤 해결** ([#3](https://github.com/GRT47/HKG_5W_USB_Wlan/issues/3)):
+  - 원인: 일본 SoftBank 등 순정 Wi-Fi가 탑재되지 않은 Gen5W 차량(`init.tcc803x.wifi.broadcom.rc` 부재)에는 `/system/bin/wpa_supplicant`와 `/system/bin/hostapd`가 없어, 주변 Wi-Fi 검색(`survey_info`)은 동작하지만 실제 연결이 진행되지 않고 `연결 중...`에 멈추는 문제가 있었습니다.
+  - 수정:
+    - `w1.fi` `wpa_supplicant` 2.10 · `hostapd` 2.10을 **ARMv7 정적 바이너리(`musl` + `libnl-tiny`, 공유 라이브러리 의존성 없음)**로 크로스컴파일해 패키지(`bin/`)와 OTA(`ota/wpa_supplicant.gz.b64`, `ota/hostapd.gz.b64`)에 함께 배포합니다.
+    - 순정 Wi-Fi 탑재 차량은 기존과 동일하게 `/system/bin/wpa_supplicant` / `/system/bin/hostapd`(`hostapd_usb`)를 우선 사용하며, 없는 차량에서만 자동으로 내장/OTA 정적 바이너리로 폴백합니다.
+    - `UsbWifiStatusMain`에서 시스템 바이너리 부재 시 부팅 직후 필요한 폴백 모듈을 GitHub OTA로 자동 다운로드(`sha256` 검증 + `gunzip` + `chmod 755`)해 설치합니다.
+- **데몬 중복 실행 레이스·무한 재시작 루프·sysfs 경고 수정**:
+  - `mkdir "$TMP_DIR/daemon.lockdir"` 원자적 락을 추가해 재설치/부팅 시 데몬 2개가 동시에 실행되던 레이스를 차단했습니다.
+  - 실행 바이너리가 없으면 `daemon_error.txt`(`missing_wpa_supplicant` / `missing_hostapd`) 기록 후 UI에 명확히 안내하고 30초 백오프를 적용하며, 프로세스 생존(`/proc/$pid`)을 실제 확인한 뒤에만 시작 완료를 기록합니다.
+  - USB modeswitch 복구 시 `$_d/authorized` 쓰기 가능 여부를 먼저 확인해 불필요한 오류 로그를 제거했습니다.
+
+---
+
 ## v2.0.11 — 2026-12-02
 
 ### 수정 (클라이언트 / STA 모드)
