@@ -14,6 +14,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -215,6 +216,50 @@ def verify_kernel_modules(pkg_mod_dir: Path) -> None:
         )
 
 
+def verify_shell_compat(scripts: dict[str, str]) -> None:
+    """Ensure generated shell scripts do not call commands missing on stock Android 4.4.2 mksh."""
+    banned = re.compile(
+        r"(?:^|[|;&`(\s])(printf|usleep|head|tail|awk|sed|tr|cut|pgrep|pkill|pidof|seq)(?:\s|$|[;|&)`])"
+    )
+    errors: list[str] = []
+    for name, content in scripts.items():
+        in_ksh_guard = False
+        in_ksh_else = False
+        heredoc_end: str | None = None
+        for lineno, line in enumerate(content.splitlines(), 1):
+            stripped = line.strip()
+            if heredoc_end is not None:
+                if stripped == heredoc_end:
+                    heredoc_end = None
+                continue
+            if "<<" in line and not stripped.startswith("#"):
+                m_hd = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", line)
+                if m_hd:
+                    heredoc_end = m_hd.group(1)
+            if not stripped or stripped.startswith("#"):
+                continue
+            if "KSH_VERSION" in line and stripped.startswith("if "):
+                in_ksh_guard = True
+                in_ksh_else = False
+                continue
+            if in_ksh_guard and stripped == "else":
+                in_ksh_else = True
+                continue
+            if in_ksh_guard and stripped == "fi":
+                in_ksh_guard = False
+                in_ksh_else = False
+                continue
+            if in_ksh_else:
+                continue
+            code_part = re.sub(r"\s+#.*$", "", line)
+            m = banned.search(code_part)
+            if m:
+                errors.append(f"{name}:{lineno}: unguarded '{m.group(1)}' not in stock Android 4.4: {stripped}")
+    if errors:
+        raise RuntimeError("Shell compatibility check failed:\n" + "\n".join(errors))
+    print(f"Verified Android 4.4 mksh shell compatibility across {len(scripts)} script(s)")
+
+
 def build() -> None:
     if PKG_SRC_DIR.exists():
         shutil.rmtree(PKG_SRC_DIR)
@@ -372,7 +417,7 @@ def build() -> None:
         "if [ -d /storage/usb0 ]; then\n"
         "    ULOG=\"/storage/usb0/usbwifi_hotspot_log\"\n"
         "    mkdir -p \"$ULOG\" 2>/dev/null\n"
-        "    echo \"Installed v2.0.10 at $(date)\" > \"$ULOG/install_ok.txt\" 2>/dev/null\n"
+        "    echo \"Installed v2.0.11 at $(date)\" > \"$ULOG/install_ok.txt\" 2>/dev/null\n"
         "    cp \"$TMP_DIR/\"*.log \"$ULOG/\" 2>/dev/null\n"
         "    cp \"$TMP_DIR/\"*.txt \"$ULOG/\" 2>/dev/null\n"
         "    for _cf in \"$TMP_DIR/\"*.conf; do\n"
@@ -491,7 +536,7 @@ def build() -> None:
     # 6. Background service daemon (svc/usbwifi-hotspot-daemon.sh)
     daemon_sh = (
         "#!/system/bin/sh\n"
-        "# USB Wireless LAN Card Hotspot (AP) & Client (STA) Daemon for HKG Gen5W (v2.0.10)\n"
+        "# USB Wireless LAN Card Hotspot (AP) & Client (STA) Daemon for HKG Gen5W (v2.0.11)\n"
         "export PATH=/data/nemesis/bin:/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin\n"
         "export LD_LIBRARY_PATH=/vendor/lib:/system/lib\n"
         "export ANDROID_ROOT=/system\n"
@@ -555,6 +600,23 @@ def build() -> None:
         "echo \"$$\" > \"$TMP_DIR/daemon.pid\" 2>/dev/null\n"
         "# Clear any stale one-shot trigger files left over across reboots\n"
         "rm -f \"$TMP_DIR/force_restart\" \"$TMP_DIR/ota_reload_daemon\" \"$TMP_DIR/trigger_scan\" \"$TMP_DIR/disconnect_sta\" \"$TMP_DIR/sta_paused\" \"$TMP_DIR/trigger_modeswitch\" \"$TMP_DIR/modeswitch_done\" \"$TMP_DIR/wpa_ctrl_req\" \"$TMP_DIR/wpa_ctrl_done\" 2>/dev/null\n"
+        "\n"
+        "# Stock Android 4.4.2 mksh has no 'printf' builtin/binary; use 'print -r' on mksh.\n"
+        "raw_print() {\n"
+        "    if [ -n \"${KSH_VERSION:-}\" ]; then\n"
+        "        print -rn -- \"$1\"\n"
+        "    else\n"
+        "        printf '%s' \"$1\"\n"
+        "    fi\n"
+        "}\n"
+        "\n"
+        "raw_println() {\n"
+        "    if [ -n \"${KSH_VERSION:-}\" ]; then\n"
+        "        print -r -- \"$1\"\n"
+        "    else\n"
+        "        printf '%s\\n' \"$1\"\n"
+        "    fi\n"
+        "}\n"
         "\n"
         "load_config() {\n"
         "    USB_VID=\"0bda\"\n"
@@ -708,6 +770,7 @@ def build() -> None:
         "# reliable (it still reports our own AP \"SSID=HKG_USB_Hotspot\" after switching AP -> STA).\n"
         "sta_link_up() {\n"
         "    local _os=\"\"\n"
+        "    [ -f \"/sys/class/net/$1/operstate\" ] || return 1\n"
         "    read -r _os < \"/sys/class/net/$1/operstate\" 2>/dev/null\n"
         "    [ \"$_os\" = \"up\" ]\n"
         "}\n"
@@ -756,7 +819,7 @@ def build() -> None:
         "                ;;\n"
         "        esac\n"
         "    done\n"
-        "    printf '%s' \"$_r2\"\n"
+        "    raw_print \"$_r2\"\n"
         "}\n"
         "\n"
         "write_wpa_network_block() {\n"
@@ -765,11 +828,24 @@ def build() -> None:
         "    _essid=\"$(wpa_escape \"$_ssid\")\"\n"
         "    if [ -n \"$_pass\" ]; then\n"
         "        _epass=\"$(wpa_escape \"$_pass\")\"\n"
-        "        printf 'network={\\n    ssid=\"%s\"\\n    scan_ssid=1\\n    key_mgmt=WPA-PSK\\n    psk=\"%s\"\\n    priority=%s\\n}\\n' \\\n"
-        "            \"$_essid\" \"$_epass\" \"$_prio\" >> \"$_conf\"\n"
+        "        {\n"
+        "            raw_println 'network={'\n"
+        "            raw_println \"    ssid=\\\"$_essid\\\"\"\n"
+        "            raw_println '    scan_ssid=1'\n"
+        "            raw_println '    key_mgmt=WPA-PSK'\n"
+        "            raw_println \"    psk=\\\"$_epass\\\"\"\n"
+        "            raw_println \"    priority=$_prio\"\n"
+        "            raw_println '}'\n"
+        "        } >> \"$_conf\"\n"
         "    else\n"
-        "        printf 'network={\\n    ssid=\"%s\"\\n    scan_ssid=1\\n    key_mgmt=NONE\\n    priority=%s\\n}\\n' \\\n"
-        "            \"$_essid\" \"$_prio\" >> \"$_conf\"\n"
+        "        {\n"
+        "            raw_println 'network={'\n"
+        "            raw_println \"    ssid=\\\"$_essid\\\"\"\n"
+        "            raw_println '    scan_ssid=1'\n"
+        "            raw_println '    key_mgmt=NONE'\n"
+        "            raw_println \"    priority=$_prio\"\n"
+        "            raw_println '}'\n"
+        "        } >> \"$_conf\"\n"
         "    fi\n"
         "}\n"
         "\n"
@@ -796,16 +872,16 @@ def build() -> None:
         "    fi\n"
         "    if is_ui_daemon_alive; then\n"
         "        rm -f \"$TMP_DIR/wpa_ctrl_done\" 2>/dev/null\n"
-        "        printf '%s %s\\n' \"$_iface\" \"$_action\" > \"$TMP_DIR/wpa_ctrl_req.tmp\" 2>/dev/null && \\\n"
+        "        raw_println \"$_iface $_action\" > \"$TMP_DIR/wpa_ctrl_req.tmp\" 2>/dev/null && \\\n"
         "            mv \"$TMP_DIR/wpa_ctrl_req.tmp\" \"$TMP_DIR/wpa_ctrl_req\" 2>/dev/null\n"
-        "        for _w in 1 2 3 4 5 6 7 8 9 10; do\n"
+        "        for _w in 1 2 3; do\n"
         "            if [ -f \"$TMP_DIR/wpa_ctrl_done\" ]; then\n"
         "                read -r _rc < \"$TMP_DIR/wpa_ctrl_done\" 2>/dev/null\n"
         "                rm -f \"$TMP_DIR/wpa_ctrl_done\" 2>/dev/null\n"
         "                [ \"$_rc\" = \"0\" ] && return 0\n"
         "                return 1\n"
         "            fi\n"
-        "            usleep 200000 2>/dev/null || sleep 1\n"
+        "            sleep 1\n"
         "        done\n"
         "        rm -f \"$TMP_DIR/wpa_ctrl_req\" 2>/dev/null\n"
         "        return 1\n"
@@ -1547,8 +1623,12 @@ def build() -> None:
         "\n"
         "start_sta_on_iface() {\n"
         "    local _iface=\"$1\" _prio=100 _s_line _s_ssid _s_pass _wpid _has_net=0 _tab _cr\n"
-        "    _tab=\"$(printf '\\t')\"\n"
-        "    _cr=\"$(printf '\\r')\"\n"
+        "    _tab=\"\t\"\n"
+        "    if [ -n \"${KSH_VERSION:-}\" ]; then\n"
+        "        _cr=\"$(print -n '\\r')\"\n"
+        "    else\n"
+        "        _cr=\"$(printf '\\r')\"\n"
+        "    fi\n"
         "    load_config\n"
         "    stop_ap_daemons\n"
         "    stop_sta_daemons\n"
@@ -1614,6 +1694,9 @@ def build() -> None:
         "    rm -f \"$TMP_DIR/wpa_supplicant.conf\" 2>/dev/null\n"
         "    cp \"$WIFI_WORK_DIR/wpa_supplicant.conf\" \"$TMP_DIR/wpa_supplicant.conf\" 2>/dev/null\n"
         "    chmod 600 \"$TMP_DIR/wpa_supplicant.conf\" 2>/dev/null\n"
+        "    if [ \"$_has_net\" = \"1\" ] && ! grep -q \"^network={\" \"$WIFI_WORK_DIR/wpa_supplicant.conf\" 2>/dev/null; then\n"
+        "        log_info \"WARN: wpa_supplicant.conf has no network={} block despite STA_SSID=$STA_SSID\"\n"
+        "    fi\n"
         "    iptables -D INPUT -i \"$_iface\" -j ACCEPT 2>/dev/null\n"
         "    iptables -D OUTPUT -o \"$_iface\" -j ACCEPT 2>/dev/null\n"
         "    iptables -I INPUT 1 -i \"$_iface\" -j ACCEPT 2>/dev/null\n"
@@ -1662,7 +1745,7 @@ def build() -> None:
         "}\n"
         "\n"
         "is_sta_healthy() {\n"
-        "    local _iface=\"$1\" _wpid _wfd _cpid _cfd _sta_cidr _sta_ip _sta_net _gw _dns1 _dns2 _w0_net _rm _rm_ip _rtbl _rpref _assoc=0 _rproc _cur_net=\"\"\n"
+        "    local _iface=\"$1\" _wpid _wfd _cpid _cfd _sta_cidr _sta_ip _sta_net _gw _dns1 _dns2 _w0_net _rm _rm_ip _rtbl _rpref _assoc=0 _rproc _cur_net=\"\" _cl\n"
         "    [ -n \"$_iface\" ] || return 1\n"
         "    [ -d \"/sys/class/net/$_iface\" ] || return 1\n"
         "    if [ -f \"$TMP_DIR/wpa_supplicant.pid\" ]; then\n"
@@ -1696,8 +1779,21 @@ def build() -> None:
         "    if [ \"$_assoc\" = \"1\" ]; then\n"
         "        STA_DISCONN_TICKS=0\n"
         "        STA_KICK_TICK=0\n"
-        "        _cur_net=\"$(grep -E '^(bssid|ssid)=' \"$TMP_DIR/wpa_status.txt\" 2>/dev/null | head -n 1)\"\n"
-        "        [ -z \"$_cur_net\" ] && _cur_net=\"$(grep '^SSID=' \"$TMP_DIR/sta_ap_info.txt\" 2>/dev/null | head -n 1)\"\n"
+        "        _cur_net=\"\"\n"
+        "        if [ -f \"$TMP_DIR/wpa_status.txt\" ]; then\n"
+        "            while IFS= read -r _cl || [ -n \"$_cl\" ]; do\n"
+        "                case \"$_cl\" in\n"
+        "                    bssid=*|ssid=*) _cur_net=\"$_cl\"; break ;;\n"
+        "                esac\n"
+        "            done < \"$TMP_DIR/wpa_status.txt\"\n"
+        "        fi\n"
+        "        if [ -z \"$_cur_net\" ] && [ -f \"$TMP_DIR/sta_ap_info.txt\" ]; then\n"
+        "            while IFS= read -r _cl || [ -n \"$_cl\" ]; do\n"
+        "                case \"$_cl\" in\n"
+        "                    SSID=*) _cur_net=\"$_cl\"; break ;;\n"
+        "                esac\n"
+        "            done < \"$TMP_DIR/sta_ap_info.txt\"\n"
+        "        fi\n"
         "        if [ -n \"$STA_ACTIVE_NET\" ] && [ -n \"$_cur_net\" ] && [ \"$_cur_net\" != \"$STA_ACTIVE_NET\" ]; then\n"
         "            log_info \"STA roamed ($STA_ACTIVE_NET -> $_cur_net) -> refreshing DHCP\"\n"
         "            clear_sta_network_state \"$_iface\"\n"
@@ -1990,6 +2086,14 @@ def build() -> None:
             shutil.copy2(ko_file, pkg_mod_dir / ko_file.name)
 
     verify_kernel_modules(pkg_mod_dir)
+    verify_shell_compat(
+        {
+            "usbwifi-hotspot-daemon.sh": daemon_sh,
+            "launch.sh": launch_sh,
+            "post.sh": post_sh,
+            "preun.sh": preun_sh,
+        }
+    )
 
     # Generate pure-text GitHub OTA manifest & assets in ota/
     jar_bytes = stage_jar.read_bytes()
@@ -2002,20 +2106,18 @@ def build() -> None:
 
     version_manifest = json.dumps(
         {
-            "version": "2.0.10",
+            "version": "2.0.11",
             "repo": "GRT47/HKG_5W_USB_Wlan",
             "branch": "main",
             "sha256_jar": sha256_jar,
             "sha256_daemon": sha256_daemon,
             "sha256_launch": sha256_launch,
-            "description": "HKG Gen5W USB Wi-Fi Hotspot & Client Dual Mode (v2.0.10: Fix STA rtwlan1 UI detection, wpa_ctrl socket scan/reconnect, disconnect/roaming LTE recovery, wlan0/rmnet policy rules, RSSI-sorted paginated scan list, open Wi-Fi, interactive saved networks & post-update What's New popup)",
+            "description": "HKG Gen5W USB Wi-Fi Hotspot & Client Dual Mode (v2.0.11: Fix STA connecting hang caused by missing printf/usleep/head on stock Android 4.4.2 mksh, plus REASSOCIATE kick & POLL throttle)",
             "release_notes": (
-                "• 8851BU/듀얼 인터페이스(rtwlan1) 클라이언트 대시보드 표시 오류 수정\n"
-                "• wpa_supplicant 제어 소켓 직접 연동으로 Wi-Fi 검색·연결 안정화\n"
-                "• Wi-Fi 끊김·로밍 시 순정 LTE(블루링크/OTA) 먹통 방지 및 DNS 자동 복구\n"
-                "• 순정 무선 카플레이/AA(wlan0)·LTE 충돌 방지 및 iPhone 등 서브넷 자동 대응\n"
-                "• 주변 Wi-Fi 신호 세기순 정렬·페이지 이동, 개방형(비번 없음) 및 저장 Wi-Fi 터치 연결 지원\n"
-                "• OTA 업데이트 후 변경 내역 안내 팝업 추가 (상세 정보 화면에서 언제든 다시 보기 가능)"
+                "• Wi-Fi 클라이언트 모드 연결 시 '연결 중'에서 멈추던 현상 해결 (Android 4.4 mksh 쉘 호환 수정)\n"
+                "• 순정 쉘에 printf/usleep/head 명령이 없어 wpa_supplicant.conf 설정이 비어있던 문제 수정\n"
+                "• wpa_ctrl 소켓 REASSOCIATE 우선 시도 및 10초 지연 제거로 연결 속도 개선\n"
+                "• Wi-Fi 검색·신호 폴링 최적화 및 패키지 빌드 쉘 호환성 자동 검증 추가"
             ),
         },
         indent=2,

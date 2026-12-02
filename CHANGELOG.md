@@ -5,6 +5,22 @@ HKG Gen5W USB Wi-Fi Hotspot (AP) & Client (STA) Enabler의 버전별 변경 사�
 
 ---
 
+## v2.0.11 — 2026-12-02
+
+### 수정 (클라이언트 / STA 모드)
+- **Wi-Fi 선택 후 '연결 중' 무한 대기 수정** ([#2](https://github.com/GRT47/HKG_5W_USB_Wlan/issues/2)):
+  - 원인: 순정 Android 4.4.2 셸(`/system/bin/sh`, `mksh`)에 `printf`, `usleep`, `head` 명령이 없어 `write_wpa_network_block()`, `wpa_escape()`, `send_wpa_ctrl()`, `saved_sta.conf` 탭 파싱(`_tab`), `is_sta_healthy()`가 실패하고, `wpa_supplicant.conf`에 `network={}` 블록이 전혀 기록되지 않으며(`77 bytes`) 매 호출마다 10초씩 지연되었습니다.
+  - 수정:
+    - `raw_print()` / `raw_println()` 헬퍼를 추가해 `mksh`에서는 내장 `print -r --` / `print -rn --`을 사용하고, `saved_sta.conf` 구분자(`_tab` 리터럴 탭, `_cr` `KSH_VERSION` 분기)와 `is_sta_healthy()`(`head -n 1`·`grep -E` 제거)까지 순정 셸 100% 호환으로 교체했습니다.
+    - `send_wpa_ctrl()`의 `usleep 200000` 루프(실제 10초 대기)를 최대 3초 대기로 단축하고, `sta_link_up()`이 동글 미연결 시 `operstate` 부재 에러를 출력하지 않도록 보강했습니다.
+- **`wpa_ctrl` 소켓 연결·폴링 개선 (`UsbWifiStatusMain`)**:
+  - `KICK_CONNECT`에서 이미 스캔 중인 상태에서도 즉시 재결합을 시도하도록 `REASSOCIATE`를 우선 전송하고(`RECONNECT` 폴백), 대시보드 `POLL` 요청을 3초 간격으로 스로틀링하며 `COMPLETED` 상태에서만 `SIGNAL_POLL`을 호출해 `wpa_supplicant.log` 도배를 줄였습니다.
+
+### 개발 / 검증
+- `build_package.py`에 `verify_shell_compat()` 검증 단계를 추가해 순정 Android 4.4.2에 없는 셸 명령(`printf`, `usleep`, `head`, `tail`, `awk`, `sed`, `tr`, `cut`, `pgrep`, `pkill`, `pidof`, `seq`)이 가드 없이 스크립트에 포함되면 빌드를 즉시 차단합니다.
+
+---
+
 ## v2.0.10 — 2026-11-26
 
 ### 수정 (클라이언트 / STA 모드)

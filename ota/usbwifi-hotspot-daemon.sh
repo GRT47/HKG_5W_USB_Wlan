@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# USB Wireless LAN Card Hotspot (AP) & Client (STA) Daemon for HKG Gen5W (v2.0.10)
+# USB Wireless LAN Card Hotspot (AP) & Client (STA) Daemon for HKG Gen5W (v2.0.11)
 export PATH=/data/nemesis/bin:/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin
 export LD_LIBRARY_PATH=/vendor/lib:/system/lib
 export ANDROID_ROOT=/system
@@ -63,6 +63,23 @@ exec >>"$TMP_DIR/daemon_stdout.log" 2>&1
 echo "$$" > "$TMP_DIR/daemon.pid" 2>/dev/null
 # Clear any stale one-shot trigger files left over across reboots
 rm -f "$TMP_DIR/force_restart" "$TMP_DIR/ota_reload_daemon" "$TMP_DIR/trigger_scan" "$TMP_DIR/disconnect_sta" "$TMP_DIR/sta_paused" "$TMP_DIR/trigger_modeswitch" "$TMP_DIR/modeswitch_done" "$TMP_DIR/wpa_ctrl_req" "$TMP_DIR/wpa_ctrl_done" 2>/dev/null
+
+# Stock Android 4.4.2 mksh has no 'printf' builtin/binary; use 'print -r' on mksh.
+raw_print() {
+    if [ -n "${KSH_VERSION:-}" ]; then
+        print -rn -- "$1"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+raw_println() {
+    if [ -n "${KSH_VERSION:-}" ]; then
+        print -r -- "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
 
 load_config() {
     USB_VID="0bda"
@@ -216,6 +233,7 @@ apply_country_code() {
 # reliable (it still reports our own AP "SSID=HKG_USB_Hotspot" after switching AP -> STA).
 sta_link_up() {
     local _os=""
+    [ -f "/sys/class/net/$1/operstate" ] || return 1
     read -r _os < "/sys/class/net/$1/operstate" 2>/dev/null
     [ "$_os" = "up" ]
 }
@@ -264,7 +282,7 @@ wpa_escape() {
                 ;;
         esac
     done
-    printf '%s' "$_r2"
+    raw_print "$_r2"
 }
 
 write_wpa_network_block() {
@@ -273,11 +291,24 @@ write_wpa_network_block() {
     _essid="$(wpa_escape "$_ssid")"
     if [ -n "$_pass" ]; then
         _epass="$(wpa_escape "$_pass")"
-        printf 'network={\n    ssid="%s"\n    scan_ssid=1\n    key_mgmt=WPA-PSK\n    psk="%s"\n    priority=%s\n}\n' \
-            "$_essid" "$_epass" "$_prio" >> "$_conf"
+        {
+            raw_println 'network={'
+            raw_println "    ssid=\"$_essid\""
+            raw_println '    scan_ssid=1'
+            raw_println '    key_mgmt=WPA-PSK'
+            raw_println "    psk=\"$_epass\""
+            raw_println "    priority=$_prio"
+            raw_println '}'
+        } >> "$_conf"
     else
-        printf 'network={\n    ssid="%s"\n    scan_ssid=1\n    key_mgmt=NONE\n    priority=%s\n}\n' \
-            "$_essid" "$_prio" >> "$_conf"
+        {
+            raw_println 'network={'
+            raw_println "    ssid=\"$_essid\""
+            raw_println '    scan_ssid=1'
+            raw_println '    key_mgmt=NONE'
+            raw_println "    priority=$_prio"
+            raw_println '}'
+        } >> "$_conf"
     fi
 }
 
@@ -304,16 +335,16 @@ send_wpa_ctrl() {
     fi
     if is_ui_daemon_alive; then
         rm -f "$TMP_DIR/wpa_ctrl_done" 2>/dev/null
-        printf '%s %s\n' "$_iface" "$_action" > "$TMP_DIR/wpa_ctrl_req.tmp" 2>/dev/null && \
+        raw_println "$_iface $_action" > "$TMP_DIR/wpa_ctrl_req.tmp" 2>/dev/null && \
             mv "$TMP_DIR/wpa_ctrl_req.tmp" "$TMP_DIR/wpa_ctrl_req" 2>/dev/null
-        for _w in 1 2 3 4 5 6 7 8 9 10; do
+        for _w in 1 2 3; do
             if [ -f "$TMP_DIR/wpa_ctrl_done" ]; then
                 read -r _rc < "$TMP_DIR/wpa_ctrl_done" 2>/dev/null
                 rm -f "$TMP_DIR/wpa_ctrl_done" 2>/dev/null
                 [ "$_rc" = "0" ] && return 0
                 return 1
             fi
-            usleep 200000 2>/dev/null || sleep 1
+            sleep 1
         done
         rm -f "$TMP_DIR/wpa_ctrl_req" 2>/dev/null
         return 1
@@ -1055,8 +1086,12 @@ EOF
 
 start_sta_on_iface() {
     local _iface="$1" _prio=100 _s_line _s_ssid _s_pass _wpid _has_net=0 _tab _cr
-    _tab="$(printf '\t')"
-    _cr="$(printf '\r')"
+    _tab="	"
+    if [ -n "${KSH_VERSION:-}" ]; then
+        _cr="$(print -n '\r')"
+    else
+        _cr="$(printf '\r')"
+    fi
     load_config
     stop_ap_daemons
     stop_sta_daemons
@@ -1122,6 +1157,9 @@ EOF
     rm -f "$TMP_DIR/wpa_supplicant.conf" 2>/dev/null
     cp "$WIFI_WORK_DIR/wpa_supplicant.conf" "$TMP_DIR/wpa_supplicant.conf" 2>/dev/null
     chmod 600 "$TMP_DIR/wpa_supplicant.conf" 2>/dev/null
+    if [ "$_has_net" = "1" ] && ! grep -q "^network={" "$WIFI_WORK_DIR/wpa_supplicant.conf" 2>/dev/null; then
+        log_info "WARN: wpa_supplicant.conf has no network={} block despite STA_SSID=$STA_SSID"
+    fi
     iptables -D INPUT -i "$_iface" -j ACCEPT 2>/dev/null
     iptables -D OUTPUT -o "$_iface" -j ACCEPT 2>/dev/null
     iptables -I INPUT 1 -i "$_iface" -j ACCEPT 2>/dev/null
@@ -1170,7 +1208,7 @@ EOF
 }
 
 is_sta_healthy() {
-    local _iface="$1" _wpid _wfd _cpid _cfd _sta_cidr _sta_ip _sta_net _gw _dns1 _dns2 _w0_net _rm _rm_ip _rtbl _rpref _assoc=0 _rproc _cur_net=""
+    local _iface="$1" _wpid _wfd _cpid _cfd _sta_cidr _sta_ip _sta_net _gw _dns1 _dns2 _w0_net _rm _rm_ip _rtbl _rpref _assoc=0 _rproc _cur_net="" _cl
     [ -n "$_iface" ] || return 1
     [ -d "/sys/class/net/$_iface" ] || return 1
     if [ -f "$TMP_DIR/wpa_supplicant.pid" ]; then
@@ -1204,8 +1242,21 @@ is_sta_healthy() {
     if [ "$_assoc" = "1" ]; then
         STA_DISCONN_TICKS=0
         STA_KICK_TICK=0
-        _cur_net="$(grep -E '^(bssid|ssid)=' "$TMP_DIR/wpa_status.txt" 2>/dev/null | head -n 1)"
-        [ -z "$_cur_net" ] && _cur_net="$(grep '^SSID=' "$TMP_DIR/sta_ap_info.txt" 2>/dev/null | head -n 1)"
+        _cur_net=""
+        if [ -f "$TMP_DIR/wpa_status.txt" ]; then
+            while IFS= read -r _cl || [ -n "$_cl" ]; do
+                case "$_cl" in
+                    bssid=*|ssid=*) _cur_net="$_cl"; break ;;
+                esac
+            done < "$TMP_DIR/wpa_status.txt"
+        fi
+        if [ -z "$_cur_net" ] && [ -f "$TMP_DIR/sta_ap_info.txt" ]; then
+            while IFS= read -r _cl || [ -n "$_cl" ]; do
+                case "$_cl" in
+                    SSID=*) _cur_net="$_cl"; break ;;
+                esac
+            done < "$TMP_DIR/sta_ap_info.txt"
+        fi
         if [ -n "$STA_ACTIVE_NET" ] && [ -n "$_cur_net" ] && [ "$_cur_net" != "$STA_ACTIVE_NET" ]; then
             log_info "STA roamed ($STA_ACTIVE_NET -> $_cur_net) -> refreshing DHCP"
             clear_sta_network_state "$_iface"

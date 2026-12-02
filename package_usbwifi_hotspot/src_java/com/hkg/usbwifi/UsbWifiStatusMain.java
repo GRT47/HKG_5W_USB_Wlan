@@ -59,20 +59,19 @@ import javax.net.ssl.X509TrustManager;
  */
 public class UsbWifiStatusMain {
 
-    public static final String UI_VERSION = "2.0.10";
+    public static final String UI_VERSION = "2.0.11";
     public static final String GITHUB_RAW_HOST = "raw.githubusercontent.com";
     public static final String GITHUB_OTA_BASE_PATH = "/GRT47/HKG_5W_USB_Wlan/main/ota";
     public static final String DEFAULT_RELEASE_NOTES = ""
-            + "• 8851BU/듀얼 인터페이스(rtwlan1) 클라이언트 대시보드 표시 오류 수정\n"
-            + "• wpa_supplicant 제어 소켓 직접 연동으로 Wi-Fi 검색·연결 안정화\n"
-            + "• Wi-Fi 끊김·로밍 시 순정 LTE(블루링크/OTA) 먹통 방지 및 DNS 자동 복구\n"
-            + "• 순정 무선 카플레이/AA(wlan0)·LTE 충돌 방지 및 iPhone 등 서브넷 자동 대응\n"
-            + "• 주변 Wi-Fi 신호 세기순 정렬·페이지 이동, 개방형(비번 없음) 및 저장 Wi-Fi 터치 연결 지원\n"
-            + "• OTA 업데이트 후 변경 내역 안내 팝업 추가 (상세 정보에서 다시 보기 가능)";
+            + "• Wi-Fi 클라이언트 모드 연결 시 '연결 중'에서 멈추던 현상 해결 (Android 4.4 mksh 쉘 호환 수정)\n"
+            + "• 순정 쉘에 printf/usleep/head 명령이 없어 wpa_supplicant.conf 설정이 비어있던 문제 수정\n"
+            + "• wpa_ctrl 소켓 REASSOCIATE 우선 시도 및 10초 지연 제거로 연결 속도 개선\n"
+            + "• Wi-Fi 검색·신호 폴링 최적화 및 패키지 빌드 쉘 호환성 자동 검증 추가";
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
     private static final String TMP_DIR_PATH = "/data/local/tmp/usbwifi_hotspot";
     private static final String WIFI_WORK_DIR_PATH = "/data/misc/wifi/usbwifi_hotspot";
+    private static volatile long sLastUiWpaPollMs = 0L;
 
     public static String classifyUsbWifiDongle(String vid, String pid, String confVid, String confPid) {
         if (vid == null || pid == null) return null;
@@ -519,7 +518,11 @@ public class UsbWifiStatusMain {
         }
         if ("sta".equals(snap.wifiMode) && snap.wpaSuppAlive && !snap.usbIface.isEmpty()
                 && new File(WIFI_WORK_DIR_PATH + "/wpa_ctrl/" + snap.usbIface).exists()) {
-            handleWpaCtrlRequest(snap.usbIface, "POLL");
+            long nowMs = System.currentTimeMillis();
+            if (nowMs - sLastUiWpaPollMs >= 3000L) {
+                sLastUiWpaPollMs = nowMs;
+                handleWpaCtrlRequest(snap.usbIface, "POLL");
+            }
         }
         File wpaStatusFile = new File(tmpDir, "wpa_status.txt");
         if (wpaStatusFile.isFile() && snap.wpaSuppAlive) {
@@ -4182,7 +4185,10 @@ public class UsbWifiStatusMain {
         if (iface == null || iface.isEmpty() || action == null || action.isEmpty()) return false;
         if ("KICK_CONNECT".equals(action)) {
             wpaCtrlCommand(iface, "ENABLE_NETWORK all", 1500);
-            String rec = wpaCtrlCommand(iface, "RECONNECT", 1500);
+            String rec = wpaCtrlCommand(iface, "REASSOCIATE", 1500);
+            if (rec == null || !rec.trim().startsWith("OK")) {
+                rec = wpaCtrlCommand(iface, "RECONNECT", 1500);
+            }
             if (rec != null && rec.trim().startsWith("OK")) {
                 wpaCtrlCommand(iface, "SCAN", 1500);
                 return true;
@@ -4195,14 +4201,18 @@ public class UsbWifiStatusMain {
         }
         if ("POLL".equals(action)) {
             boolean statusOk = false;
+            boolean isCompleted = false;
             String st = wpaCtrlCommand(iface, "STATUS", 800);
             if (st != null && st.contains("wpa_state=")) {
                 statusOk = true;
+                isCompleted = st.contains("wpa_state=COMPLETED");
                 try { writeBytesAtomic(new File(TMP_DIR_PATH, "wpa_status.txt"), st.getBytes(UTF8)); } catch (Throwable ignored) {}
             }
-            String sig = wpaCtrlCommand(iface, "SIGNAL_POLL", 800);
-            if (sig != null && sig.contains("RSSI=")) {
-                try { writeBytesAtomic(new File(TMP_DIR_PATH, "wpa_signal.txt"), sig.getBytes(UTF8)); } catch (Throwable ignored) {}
+            if (isCompleted) {
+                String sig = wpaCtrlCommand(iface, "SIGNAL_POLL", 800);
+                if (sig != null && sig.contains("RSSI=")) {
+                    try { writeBytesAtomic(new File(TMP_DIR_PATH, "wpa_signal.txt"), sig.getBytes(UTF8)); } catch (Throwable ignored) {}
+                }
             }
             String sr = wpaCtrlCommand(iface, "SCAN_RESULTS", 1200);
             if (sr != null && sr.contains("bssid")) {
