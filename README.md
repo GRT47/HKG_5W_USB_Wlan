@@ -119,3 +119,21 @@ wsl sh -c "sh package_usbwifi_hotspot/kernel_build/setup_build_env.sh && sh pack
 # 2. Java UI 컴파일, 자체 유닛 테스트, 커널 심볼 검증 및 NEMESIS ZIP + OTA 생성
 python package_usbwifi_hotspot/build_package.py
 ```
+
+---
+
+## 알려진 동작 참고
+
+- **CarPlay 세션 중 USB 포트 전원 리셋**: 무선/유선 CarPlay 초기화 과정에서 순정 CarPlay 앱(`DipoService.resetUSB()`)이 마이컴(`SYS_VBUS_OFF_ON_C`, `0x128`)을 통해 약 2.5초간 USB 포트 전원을 차단하는 사례가 제보되었습니다([#6](https://github.com/GRT47/HKG_5W_USB_Wlan/issues/6)). 장착 직후 동글이 스스로 분리됐다 재연결되면 이 동작이 원인일 수 있습니다.
+- **콜드부팅 시 AOA 프로빙 선점 간격**: 본 패키지는 부팅 직후 데몬이 `sys.boot_completed=1` 대기 전에 커널 모듈을 먼저 로드하도록 설계되어 있으나, 일부 차종(예: 싼타페 TM23 `tcc897x` 사례, [#6](https://github.com/GRT47/HKG_5W_USB_Wlan/issues/6))에서는 드라이버 로드보다 Android Auto 프로빙이 먼저 일어날 수 있습니다.
+
+---
+
+## 라이선스 (License)
+
+Copyright (C) 2026 GRT47
+
+- **본 저장소 원본 코드** (Java UI [`UsbWifiStatusMain.java`](package_usbwifi_hotspot/src_java/com/hkg/usbwifi/UsbWifiStatusMain.java), 데몬/런처 셸 스크립트, 빌드 스크립트 등): **[GNU General Public License v2.0 or later (`GPL-2.0-or-later`)](LICENSE)**
+  - This program is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation; either version 2 of the License, or (at your option) any later version.
+- **커널 모듈 패치 스크립트** ([`build_both_ko.sh`](package_usbwifi_hotspot/kernel_build/build_both_ko.sh)): 업스트림 Realtek 드라이버([`cilynx/rtl88x2bu`](https://github.com/cilynx/rtl88x2bu), [`fofajardo/rtl8851bu`](https://github.com/fofajardo/rtl8851bu)) 기반 **GPL-2.0**
+- **번들 정적 바이너리** ([`ota/wpa_supplicant.gz.b64`](ota/wpa_supplicant.gz.b64), [`ota/hostapd.gz.b64`](ota/hostapd.gz.b64)): `wpa_supplicant`/`hostapd` v2.10 (BSD-3-Clause), `musl` v1.2.5 (MIT), `libnl-tiny` (LGPL-2.1) — 원저작권 고지 및 라이선스 전문은 **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)**를 참고하세요.
