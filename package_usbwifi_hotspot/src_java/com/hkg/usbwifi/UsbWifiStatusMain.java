@@ -799,6 +799,11 @@ public class UsbWifiStatusMain {
         File netRoot = new File("/sys/class/net");
         File[] nets = netRoot.listFiles();
         if (nets == null) return "";
+        // The daemon renames the hotspot's interface to tether; a tether of the car's own is not wireless
+        File tether = new File(netRoot, "tether");
+        if (new File(tether, "wireless").isDirectory() || new File(tether, "phy80211").exists()) {
+            return "tether";
+        }
         Map<String, Integer> rtwlanMap = new LinkedHashMap<String, Integer>();
         for (File net : nets) {
             String ifname = net.getName();
