@@ -12,8 +12,8 @@
 - **순정 시스템 무간섭 격리 설계**
   - 인터페이스 이름을 `rtwlan0`으로 분리하고, 독립 실행형 `hostapd_usb` 바이너리 패치 및 커널 드라이버 내장 DHCP 포트 변환(`UDP 67 <-> 1067`)을 적용하여 순정 내장 Wi-Fi(`wlan0`), 폰 프로젝션(무선 카플레이/안드로이드 오토), 텔레매틱스(블루링크/기아 커넥트)와 충돌하지 않습니다.
 - **무선 CarPlay 연동 (AP 모드)**
-  - 순정 CarPlay 스택은 `wlan0`과 `tether`만 Wi-Fi로 인식하므로, 핫스팟을 켤 때 인터페이스 이름을 `rtwlan0`에서 `tether`로 바꾸고 핫스팟 이름·비밀번호를 `/data/nemesis/epp/external-ap`(root 전용 `0600`)에 기록합니다. [`projection.carplay-aa`](https://github.com/xwtk/projection.carplay-aa) 1.0.25 이상이 이 파일을 읽습니다.
-  - 인터페이스가 이미 켜져 있으면(예: 클라이언트 모드에서 전환한 직후) 이름을 바꿀 수 없어 `rtwlan0`을 그대로 사용하며, 재부팅하거나 동글을 다시 꽂으면 적용됩니다. 차량에 자체 `tether` 인터페이스가 있으면 이름을 바꾸지 않습니다.
+  - 순정 CarPlay 스택은 `wlan0`과 `tether`만 Wi-Fi로 인식하므로, [`projection.carplay-aa`](https://github.com/xwtk/projection.carplay-aa) 1.0.25 이상이 설치된 환경(`/data/nemesis/epp` 존재)에서 핫스팟을 켤 때 인터페이스 이름을 `rtwlan0`에서 `tether`로 바꾸고 핫스팟 이름·비밀번호를 `/data/nemesis/epp/external-ap`(root 전용 `0600`)에 기록합니다.
+  - `/data/nemesis/epp`가 없는 차량에서는 기존처럼 `rtwlan0` 이름을 그대로 유지합니다. 인터페이스가 이미 켜져 있으면(예: 클라이언트 모드에서 전환한 직후) 이름을 바꿀 수 없어 `rtwlan0`을 그대로 사용하며, 재부팅하거나 동글을 다시 꽂으면 적용됩니다. 차량에 자체 `tether` 인터페이스가 있으면 이름을 바꾸지 않습니다.
 - **차종별 서브넷 자동 감지 (`AUTO`)**
   - 순정 내장 Wi-Fi(`wlan0` / `bcmdhd.ko`)가 있는 차량(EV6 등): `192.168.43.1/24` 대역 자동 사용
   - 순정 내장 Wi-Fi가 없는 차량(아이오닉 5, K8 HEV, 니로 EV 등): `192.168.0.1/24` 대역 자동 사용 (미사용 내부 `eth0` `192.168.0.123` 경로 충돌 자동 해제)
